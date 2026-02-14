@@ -1,0 +1,7 @@
+# TUI 美化
+rich
+# GUI
+customtkinter
+packaging
+# 打包工具
+pyinstaller
