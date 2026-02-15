@@ -289,9 +289,13 @@ class MediaRenamer:
                 'filename': fpath.name # Secondary sort
             }
             
-            if base_name not in groups:
-                groups[base_name] = []
-            groups[base_name].append(file_ctx)
+            # Group by (Base Name, Extension) to allow independent numbering for different formats
+            # e.g. IMG_001.JPG and IMG_001.NEF should both start at 001 if they are the first of their kind
+            group_key = (base_name, fpath.suffix.lower())
+            
+            if group_key not in groups:
+                groups[group_key] = []
+            groups[group_key].append(file_ctx)
 
         # 4. Resolve Collisions & Execute
         total_groups = len(groups)
@@ -307,7 +311,7 @@ class MediaRenamer:
 
         sorted_groups = sorted(groups.items()) # Process groups in alphabetical order of base name
 
-        for base_name, file_list in sorted_groups:
+        for (base_name, group_ext), file_list in sorted_groups:
             if self.stop_requested: break
             
             # Sort files within the group
@@ -318,7 +322,7 @@ class MediaRenamer:
             
             for index, ctx in enumerate(file_list):
                 original_path = ctx['path']
-                ext = ctx['ext']
+                ext = ctx['ext'] # Use original case extension
                 
                 # Naming Logic:
                 # If group size > 1, ALL files get sequence number: _001, _002...
