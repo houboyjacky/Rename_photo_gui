@@ -3,5 +3,9 @@ rich
 # GUI
 customtkinter
 packaging
+Pillow
+tkinterdnd2
+
 # 打包工具
 pyinstaller
+

@@ -89,8 +89,12 @@ pyinstaller --clean --noconfirm --name "${APP_NAME}" \
     --specpath "${WORK_DIR}" \
     --collect-all customtkinter \
     --collect-all rich \
+    --collect-all PIL \
+    --collect-all tkinterdnd2 \
     --add-data "exiftool_dist_clean:exiftool_dist" \
     "${WORK_DIR}/src/rename_media_gui.py"
+
+
 
 # Clean up temp folder
 rm -rf "exiftool_dist_clean"

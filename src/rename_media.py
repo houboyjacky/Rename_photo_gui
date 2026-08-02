@@ -16,6 +16,9 @@ import sys
 from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Optional, Callable
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
 
 # Rich Imports (CLI Only)
 try:
@@ -31,7 +34,13 @@ except ImportError:
 # Logger Configuration (Library level)
 logger = logging.getLogger("rename_media")
 
-# --- Constants ---
+# PIL Imports
+try:
+    from PIL import Image, ImageOps
+    HAVE_PIL = True
+except ImportError:
+    HAVE_PIL = False
+
 
 SUPPORTED_EXTENSIONS = {
     # RAW
@@ -41,6 +50,7 @@ SUPPORTED_EXTENSIONS = {
     # Videos
     '.MP4', '.MOV'
 }
+
 
 DATE_TAGS = [
     'SubSecTimeOriginal',
@@ -54,10 +64,64 @@ DATE_TAGS = [
 # --- Core Logic Class ---
 
 class MediaRenamer:
-    """Core logic for scanning, metadata extraction, and renaming."""
+    """Core logic for scanning, metadata extraction, renaming, and image conversion."""
 
     def __init__(self):
         self.stop_requested = False
+
+    @staticmethod
+    def is_already_renamed(filename_or_path) -> bool:
+        """Check if file stem already conforms to MODEL_YYYYMMDD_HHMMSS(_XXX) rule."""
+        stem = Path(filename_or_path).stem
+        return bool(re.match(r'^[A-Za-z0-9_-]+_\d{8}_\d{6}(_\d{3})?$', stem))
+
+    def convert_and_resize_image(self, 
+                                 src_path: Path, 
+                                 dst_path: Path, 
+                                 max_long_edge: Optional[int] = None, 
+                                 quality: int = 90) -> bool:
+        """
+        Convert and resize image to JPEG format using LANCZOS algorithm.
+        Preserves EXIF metadata and auto-rotates based on orientation.
+        """
+        if not HAVE_PIL:
+            logger.error("Pillow library is required for image conversion.")
+            return False
+
+        try:
+            with Image.open(src_path) as img:
+                # Auto-rotate image according to EXIF Orientation tag
+                img = ImageOps.exif_transpose(img)
+
+                # Preserve EXIF metadata if present
+                exif_data = img.info.get('exif')
+
+                w, h = img.size
+                long_edge = max(w, h)
+
+                if max_long_edge and max_long_edge > 0 and long_edge > max_long_edge:
+                    scale = max_long_edge / float(long_edge)
+                    new_w = max(1, int(round(w * scale)))
+                    new_h = max(1, int(round(h * scale)))
+                    # Use LANCZOS for optimal photo downscaling quality
+                    resample_filter = getattr(getattr(Image, 'Resampling', Image), 'LANCZOS', Image.LANCZOS)
+                    img = img.resize((new_w, new_h), resample_filter)
+
+                # Convert non-RGB modes to RGB for JPEG saving
+                if img.mode in ("RGBA", "P", "LA", "1", "CMYK"):
+                    img = img.convert("RGB")
+
+                dst_path.parent.mkdir(parents=True, exist_ok=True)
+
+                save_kwargs = {'quality': max(1, min(100, quality)), 'optimize': True}
+                if exif_data:
+                    save_kwargs['exif'] = exif_data
+
+                img.save(dst_path, 'JPEG', **save_kwargs)
+                return True
+        except Exception as e:
+            logger.error(f"Image conversion failed for {src_path.name}: {e}")
+            return False
 
     def is_bundled(self) -> bool:
         """Check if running inside a PyInstaller bundle."""
@@ -78,6 +142,7 @@ class MediaRenamer:
     def check_exiftool(self) -> bool:
         """Verify ExifTool availability."""
         return bool(self.get_exiftool_cmd())
+
 
     def get_files(self, root_path: Path, recursive: bool, extensions: Optional[List[str]] = None) -> List[Path]:
         """Scan directory for supported media files."""
@@ -206,21 +271,31 @@ class MediaRenamer:
             
         return sanitize(model)
 
+    def stop(self):
+        """Signal the renamer to cancel/stop the ongoing process."""
+        self.stop_requested = True
+        logger.warning("使用者請求中斷執行 (stop requested)...")
+
     def run_rename(self, 
                    root_path: Path, 
-                   recursive: bool = True, 
+                   recursive: bool = False, 
                    dry_run: bool = False, 
                    timezone_offset: str = None,
                    extensions: List[str] = None,
                    output_dir: Optional[Path] = None,
+                   convert_image: bool = False,
+                   max_long_edge: Optional[int] = None,
+                   jpeg_quality: int = 90,
                    progress_callback: Callable = None) -> Dict[str, int]:
         """
         Execute the renaming process using a 2-pass approach:
-        1. Calculate target base names for ALL files.
+        1. Calculate target base names for ALL files (skip if already conforming to naming rule).
         2. Resolve collisions (group by base name) and assign final names.
+        3. Perform image conversion/resizing if enabled.
         """
-        
-        stats = {"success": 0, "skipped": 0, "failed": 0}
+        self.stop_requested = False
+        stats = {"success": 0, "skipped": 0, "failed": 0, "converted": 0}
+
         
         # 1. Scan
         if progress_callback: progress_callback(0, 0, "Scanning files...")
@@ -230,156 +305,221 @@ class MediaRenamer:
         if total == 0:
             return stats
 
-        # 2. Metadata extraction
-        if progress_callback: progress_callback(0, total, f"Extracting Metadata for {total} files...")
-        meta_db = self.get_metadata_batch(files, batch_size=50, progress_callback=progress_callback)
-        
-        # 3. Group files by Base Name
-        # Map: base_name -> list of (original_path, sort_key, extension)
-        groups = {} 
+        # Check if ALL files already conform to the naming rule
+        all_renamed = all(self.is_already_renamed(f) for f in files)
+        processed_files = []
 
-        if progress_callback: progress_callback(0, total, "Analyzing dates and grouping...")
+        if all_renamed:
+            logger.info("[資訊] 所有檔案已符合命名規則，跳過 Rename 步驟。")
+            stats["skipped"] = total
+            processed_files = files
+        else:
+            # 2. Metadata extraction
+            if progress_callback: progress_callback(0, total, f"Extracting Metadata for {total} files...")
+            meta_db = self.get_metadata_batch(files, batch_size=50, progress_callback=progress_callback)
+            
+            # 3. Group files by Base Name
+            groups = {} 
 
-        for i, fpath in enumerate(files):
-            if self.stop_requested: break
-            
-            fpath_abs = str(fpath.resolve())
-            meta = meta_db.get(fpath_abs)
-            
-            if not meta:
-                logger.warning(f"No metadata: {fpath.name}")
-                stats["failed"] += 1
-                continue
+            if progress_callback: progress_callback(0, total, "Analyzing dates and grouping...")
 
-            # Date determination
-            date_str = self.parse_date(meta, timezone_offset)
-            
-            # Fallback to FileModifyDate
-            if not date_str and 'FileModifyDate' in meta:
-                 raw = str(meta['FileModifyDate'])
-                 clean = re.sub(r'[^\d]', '', raw)[:14]
-                 if len(clean) >= 14:
-                     date_str = f"{clean[:8]}_{clean[8:]}"
-
-            if not date_str:
-                logger.error(f"No date found: {fpath.name}")
-                stats["failed"] += 1
-                continue
-
-            # Model Name
-            model_name = self.get_model_name(meta)
-            base_name = f"{model_name}_{date_str}"
-            
-            # Sort Key: SubSec > FileModifyDate > Original Name
-            # Try to get sub-second time for precise sorting
-            subsec = str(meta.get('SubSecTimeOriginal', '0'))
-            # Normalize subsec to integer for sorting
-            try:
-                subsec_int = int(re.sub(r'[^\d]', '', subsec)[:9]) 
-            except:
-                subsec_int = 0
-            
-            filesize = fpath.stat().st_size
-            
-            # Context for this file
-            file_ctx = {
-                'path': fpath,
-                'ext': fpath.suffix,
-                'subsec': subsec_int,
-                'filename': fpath.name # Secondary sort
-            }
-            
-            # Group by (Base Name, Extension) to allow independent numbering for different formats
-            # e.g. IMG_001.JPG and IMG_001.NEF should both start at 001 if they are the first of their kind
-            group_key = (base_name, fpath.suffix.lower())
-            
-            if group_key not in groups:
-                groups[group_key] = []
-            groups[group_key].append(file_ctx)
-
-        # 4. Resolve Collisions & Execute
-        total_groups = len(groups)
-        processed_count = 0
-        
-        # Ensure output dir exists if specified
-        if output_dir and not dry_run:
-            try:
-                output_dir.mkdir(parents=True, exist_ok=True)
-            except OSError as e:
-                logger.error(f"Failed to create output directory: {e}")
-                return stats
-
-        sorted_groups = sorted(groups.items()) # Process groups in alphabetical order of base name
-
-        for (base_name, group_ext), file_list in sorted_groups:
-            if self.stop_requested: break
-            
-            # Sort files within the group
-            # Sort by Subsec (asc), then Original Filename (asc)
-            file_list.sort(key=lambda x: (x['subsec'], x['filename']))
-            
-            count = len(file_list)
-            
-            for index, ctx in enumerate(file_list):
-                original_path = ctx['path']
-                ext = ctx['ext'] # Use original case extension
+            for i, fpath in enumerate(files):
+                if self.stop_requested: break
                 
-                # Naming Logic:
-                # If group size > 1, ALL files get sequence number: _001, _002...
-                # If group size == 1, No sequence number.
+                fpath_abs = str(fpath.resolve())
+                meta = meta_db.get(fpath_abs)
                 
-                if count > 1:
-                    seq = index + 1
-                    final_name = f"{base_name}_{seq:03d}{ext}"
-                else:
-                    final_name = f"{base_name}{ext}"
+                if not meta:
+                    logger.warning(f"No metadata: {fpath.name}")
+                    stats["failed"] += 1
+                    continue
+
+                # Date determination
+                date_str = self.parse_date(meta, timezone_offset)
+                
+                # Fallback to FileModifyDate
+                if not date_str and 'FileModifyDate' in meta:
+                     raw = str(meta['FileModifyDate'])
+                     clean = re.sub(r'[^\d]', '', raw)[:14]
+                     if len(clean) >= 14:
+                         date_str = f"{clean[:8]}_{clean[8:]}"
+
+                if not date_str:
+                    logger.error(f"No date found: {fpath.name}")
+                    stats["failed"] += 1
+                    continue
+
+                # Model Name
+                model_name = self.get_model_name(meta)
+                base_name = f"{model_name}_{date_str}"
+                
+                # Sort Key
+                subsec = str(meta.get('SubSecTimeOriginal', '0'))
+                try:
+                    subsec_int = int(re.sub(r'[^\d]', '', subsec)[:9]) 
+                except:
+                    subsec_int = 0
+                
+                file_ctx = {
+                    'path': fpath,
+                    'ext': fpath.suffix,
+                    'subsec': subsec_int,
+                    'filename': fpath.name
+                }
+                
+                group_key = (base_name, fpath.suffix.lower())
+                
+                if group_key not in groups:
+                    groups[group_key] = []
+                groups[group_key].append(file_ctx)
+
+            # 4. Resolve Collisions & Execute
+            total_groups = len(groups)
+            processed_count = 0
+            
+            # Ensure output_dir exists if specified and not dry_run
+            if output_dir and not dry_run:
+                try:
+                    output_dir.mkdir(parents=True, exist_ok=True)
+                except OSError as e:
+                    logger.error(f"Failed to create output directory: {e}")
+                    return stats
+
+            sorted_groups = sorted(groups.items())
+
+            for (base_name, group_ext), file_list in sorted_groups:
+                if self.stop_requested: break
+                
+                file_list.sort(key=lambda x: (x['subsec'], x['filename']))
+                count = len(file_list)
+                
+                for index, ctx in enumerate(file_list):
+                    original_path = ctx['path']
+                    ext = ctx['ext']
                     
-                # Determine Target
-                target_parent = output_dir if output_dir else original_path.parent
-                target_path = target_parent / final_name
-                
-                # Check for existing target (Safety check)
-                # If target exists and it's NOT the source file, we might have a collision with a pre-existing file
-                # In overwrite mode (run_rename usually implies reorganization), we might overwrite or skip.
-                # Here we skip to be safe if target exists and isn't self.
-                
-                if target_path.exists() and target_path.resolve() != original_path.resolve():
-                    # Edge case: The target filename is already taken by a file NOT in our current processing list?
-                    # Or handled in a previous pass?
-                    # To be super safe, if collision happens, generate a unique suffix.
-                    # But since we are generating unique sequences for this timestamp, collision means
-                    # either a file from another batch (unlikely with same timestamp) or pre-existing trash.
-                    # Let's verify if we need to bump the sequence.
-                    
-                    # Simple safety:
-                    if not dry_run:
-                        logger.warning(f"Target exists, skipping: {target_path.name}")
-                        stats["failed"] += 1
-                        continue
-
-                processed_count += 1
-                if progress_callback:
-                    progress_callback(processed_count, total, f"Renaming {original_path.name} -> {final_name}")
-
-                if target_path.name == original_path.name and target_path.parent == original_path.parent:
-                    stats["skipped"] += 1
-                else:
-                    if dry_run:
-                        action = "Check Copy" if output_dir else "Check Rename"
-                        logger.info(f"[DRY-RUN] {action}: {original_path.name} -> {target_path.name}")
-                        stats["success"] += 1
+                    if count > 1:
+                        seq = index + 1
+                        final_name = f"{base_name}_{seq:03d}{ext}"
                     else:
-                        try:
-                            if output_dir:
-                                shutil.move(str(original_path), str(target_path))
-                            else:
-                                os.rename(original_path, target_path)
-                            stats["success"] += 1
-                        except OSError as e:
-                            logger.error(f"Operation failed {original_path.name}: {e}")
+                        final_name = f"{base_name}{ext}"
+                        
+                    target_parent = output_dir if output_dir else original_path.parent
+                    target_path = target_parent / final_name
+                    
+                    if target_path.exists() and target_path.resolve() != original_path.resolve():
+                        if not dry_run:
+                            logger.warning(f"Target exists, skipping: {target_path.name}")
                             stats["failed"] += 1
+                            continue
+
+                    processed_count += 1
+                    if progress_callback:
+                        progress_callback(processed_count, total, f"Renaming {original_path.name} -> {final_name}")
+
+                    if target_path.name == original_path.name and target_path.parent == original_path.parent:
+                        stats["skipped"] += 1
+                        processed_files.append(original_path)
+                    else:
+                        if dry_run:
+                            action = "Check Copy" if output_dir else "Check Rename"
+                            logger.info(f"[DRY-RUN] {action}: {original_path.name} -> {target_path.name}")
+                            stats["success"] += 1
+                            processed_files.append(target_path)
+                        else:
+                            try:
+                                if output_dir:
+                                    shutil.move(str(original_path), str(target_path))
+                                else:
+                                    os.rename(original_path, target_path)
+                                stats["success"] += 1
+                                processed_files.append(target_path)
+                            except OSError as e:
+                                logger.error(f"Operation failed {original_path.name}: {e}")
+                                stats["failed"] += 1
+
+        # 5. Image Conversion Pass (Multi-threaded Parallel Resizing: CPU Cores + 1)
+        if convert_image and not self.stop_requested:
+            photo_exts = {'.JPG', '.JPEG', '.PNG', '.HEIC', '.NEF', '.NRW', '.RAF', '.ARW', '.CR2', '.CR3', '.DNG'}
+            
+            dest_dir = output_dir if output_dir else root_path
+            resize_dir = dest_dir / "resize"
+            
+            files_to_convert = []
+            if not dry_run and dest_dir.exists():
+                for item in dest_dir.iterdir():
+                    if item.is_file() and not item.name.startswith('.') and item.suffix.upper() in photo_exts:
+                        files_to_convert.append(item)
+            else:
+                files_to_convert = [f for f in processed_files if f.suffix.upper() in photo_exts]
+
+            conv_total = len(files_to_convert)
+            if conv_total > 0:
+                cpu_cores = os.cpu_count() or 4
+                max_workers = cpu_cores + 1
+                logger.info(f"開始圖片轉檔/縮圖 (共 {conv_total} 張，CPU 核心數: {cpu_cores}，使用 {max_workers} 執行緒多核心平行處理，輸出至 {resize_dir.name}/)...")
+                
+                if not dry_run:
+                    try:
+                        resize_dir.mkdir(parents=True, exist_ok=True)
+                    except Exception as e:
+                        logger.error(f"無法建立 resize 資料夾: {e}")
+                        stats["failed"] += conv_total
+                        return stats
+
+                lock = threading.Lock()
+                completed_count = 0
+
+                def convert_worker(src_img: Path) -> bool:
+                    if self.stop_requested:
+                        return False
+                    dst_img = resize_dir / f"{src_img.stem}.jpg"
+                    res_desc = f"{max_long_edge}px" if max_long_edge else "原始解析度"
+                    
+                    if dry_run:
+                        logger.info(f"[DRY-RUN 轉檔] {src_img.name} -> resize/{dst_img.name} (解析度: {res_desc}, 品質: {jpeg_quality})")
+                        return True
+                    else:
+                        success = self.convert_and_resize_image(
+                            src_img, 
+                            dst_img, 
+                            max_long_edge=max_long_edge, 
+                            quality=jpeg_quality
+                        )
+                        if success:
+                            logger.info(f"[轉檔成功] {src_img.name} -> resize/{dst_img.name} (解析度: {res_desc}, 品質: {jpeg_quality})")
+                            return True
+                        else:
+                            logger.error(f"[轉檔失敗] {src_img.name}")
+                            return False
+
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    futures = {executor.submit(convert_worker, img): img for img in files_to_convert}
+                    for future in as_completed(futures):
+                        if self.stop_requested:
+                            executor.shutdown(wait=False, cancel_futures=True)
+                            break
+                        src_img = futures[future]
+                        try:
+                            is_success = future.result()
+                            with lock:
+                                completed_count += 1
+                                if is_success:
+                                    stats["converted"] += 1
+                                else:
+                                    stats["failed"] += 1
+                                if progress_callback:
+                                    progress_callback(completed_count, conv_total, f"轉檔中 [{completed_count}/{conv_total}]: {src_img.name}")
+                        except Exception as e:
+                            logger.error(f"[轉檔異常] {src_img.name}: {e}")
+                            with lock:
+                                completed_count += 1
+                                stats["failed"] += 1
+
+
 
         return stats
+
+
 
 # --- CLI Entry Point ---
 
