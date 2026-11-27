@@ -36,9 +36,9 @@ echo "Building macOS App..."
 
 # 6. Compress for Release
 cd "${WORK_DIR}/dist"
-ZIP_NAME="${APP_NAME}_v${NEW_VERSION}.zip"
+ZIP_NAME="${APP_NAME}-v${NEW_VERSION}-macOS-$(uname -m).zip"
 echo "Compressing to $ZIP_NAME..."
-zip -r "$ZIP_NAME" "${APP_NAME}.app"
+ditto -c -k --sequesterRsrc --keepParent "${APP_NAME}.app" "$ZIP_NAME"
 
 echo "========================================"
 echo "✅ Release Ready!"
@@ -47,4 +47,4 @@ echo "File: ${WORK_DIR}/dist/$ZIP_NAME"
 echo "========================================"
 echo "Next steps:"
 echo "1. Push to GitHub: git push && git push --tags"
-echo "2. Upload $ZIP_NAME to GitHub Releases."
+echo "2. GitHub Actions publishes the release after the tagged builds pass."

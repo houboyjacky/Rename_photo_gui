@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src file:; style-src file:">
+  <title>RenameMedia</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <main>
+    <header class="masthead">
+      <div>
+        <h1>批次更名與轉檔</h1>
+        <p>依拍攝時間整理照片與影片。</p>
+      </div>
+      <p class="format"><span>檔名格式</span><code>型號_YYYYMMDD_HHMMSS</code></p>
+    </header>
+
+    <div class="workspace">
+      <form id="settings">
+        <fieldset id="inputs">
+          <section class="panel paths" aria-labelledby="folders-title">
+            <h2 id="folders-title">資料夾</h2>
+            <div class="path-field" data-field="source">
+              <label for="source">來源資料夾</label>
+              <div class="path-controls">
+                <input id="source" type="text" aria-describedby="source-help" placeholder="拖放檔案或資料夾" spellcheck="false">
+                <button type="button" class="clear" data-clear="source" aria-label="清除來源資料夾">×</button>
+                <button type="button" data-browse="source">選擇</button>
+              </div>
+              <p id="source-help" class="hint">拖放檔案時會使用它所在的資料夾。</p>
+            </div>
+            <div class="path-field" data-field="output">
+              <label for="output">輸出資料夾 <small>選填</small></label>
+              <div class="path-controls">
+                <input id="output" type="text" aria-describedby="output-help" placeholder="在原資料夾更名" spellcheck="false">
+                <button type="button" class="clear" data-clear="output" aria-label="清除輸出資料夾">×</button>
+                <button type="button" data-browse="output">選擇</button>
+              </div>
+              <p id="output-help" class="hint">指定後，重新命名的檔案會移至此處。</p>
+            </div>
+          </section>
+
+          <section class="panel options" aria-labelledby="options-title">
+            <h2 id="options-title">處理設定</h2>
+            <div class="checks">
+              <label><input id="recursive" type="checkbox">包含子資料夾</label>
+              <label><input id="dryRun" type="checkbox">模擬執行 <small>Dry Run</small></label>
+            </div>
+            <div class="conversion">
+              <label><input id="convert" type="checkbox">轉檔與縮圖</label>
+              <p class="hint">JPG 會另存於目的地的 <code>resize</code> 資料夾。</p>
+              <div class="conversion-settings">
+                <label for="resolution">解析度
+                  <select id="resolution" disabled>
+                    <option value="3840">4K（長邊 3840 px）</option>
+                    <option value="1920">Full HD（長邊 1920 px）</option>
+                    <option value="0">原始解析度</option>
+                  </select>
+                </label>
+                <label for="quality">JPG 品質
+                  <select id="quality" disabled>
+                    <option value="95">95</option><option value="90" selected>90</option>
+                    <option value="85">85</option><option value="80">80</option><option value="75">75</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+          </section>
+        </fieldset>
+        <p id="error" class="error" role="alert" tabindex="-1" hidden></p>
+        <div class="actions">
+          <p id="action-hint" class="hint">先用模擬執行預覽檔名。</p>
+          <button id="run" class="primary" type="submit" disabled>開始執行</button>
+        </div>
+      </form>
+
+      <section class="panel activity" aria-labelledby="activity-title">
+        <div class="activity-header">
+          <h2 id="activity-title">執行紀錄</h2>
+          <span id="phase" class="phase">待命</span>
+        </div>
+        <div class="progress-content">
+          <p id="status" role="status">等待開始</p>
+          <progress id="progress" aria-label="處理進度" value="0" max="1"></progress>
+        </div>
+        <p id="result" class="result" role="status" hidden></p>
+        <pre id="log" tabindex="0" aria-label="詳情">更名、轉檔與錯誤資訊會顯示於此。</pre>
+      </section>
+    </div>
+  </main>
+  <aside id="drop-overlay" aria-hidden="true" hidden><p id="drop-message"></p></aside>
+</body>
+</html>

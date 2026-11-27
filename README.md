@@ -12,7 +12,7 @@
 - **自動化命名**: 格式為 `型號_YYYYMMDD_HHMMSS.ext` (例如 `iPhone15Pro_20231225_103000.HEIC`)。
 - **圖片轉檔與縮圖**: 支援 4K (3840px) / Full HD (1920px) / 原始解析度與 95/90/85/80/75 JPG 品質，採用 Lanczos 重取樣濾鏡，自動寫入目的地 `resize` 子資料夾。
 - **多核心平行轉檔**: 自動偵測 CPU 核心數 (Max Workers = Core Count + 1) 平行處理大容量圖片。
-- **全視窗 Drag & Drop**: 支援拖拉 macOS Finder 檔案與資料夾至視窗任意處，搭配即時視覺化提示浮層與一鍵清除路徑按鈕 (`✕`)。
+- **全視窗 Drag & Drop**: 在 Apple WKWebView 介面中可拖放 Finder 檔案與資料夾。拖到指定欄位可直接設定來源或輸出，拖到視窗其他位置時會優先填入尚未設定的來源欄位。
 - **智慧檔名 Skipping**: 自動跳過符合命名規則的檔案。
 - **強大元數據**: 支援 RAW檔 (ARW, NEF, CR2...), HEIC, JPG, MOV, MP4 等，精準抓取拍攝時間與相機型號。
 - **防止檔名衝突**: 自動處理重複檔名，加上流水號 (001, 002...) 且依副檔名獨立計算。
@@ -28,7 +28,8 @@
 ├── src/                  # 原始碼目錄
 │   ├── __init__.py
 │   ├── rename_media.py       # 核心邏輯 (Core Logic)
-│   └── rename_media_gui.py   # GUI 介面程式碼 (Entry Point)
+│   ├── rename_media_gui.py   # AppKit 視窗、Finder 拖放與 WKWebView 橋接
+│   └── web/                  # 隨 App 封裝的 HTML、CSS、JavaScript
 ├── assets/               # 資源檔 (App Icon)
 ├── scripts/              # 工具腳本
 │   └── build_macos.sh        # 一鍵打包腳本
@@ -45,7 +46,7 @@
 
 ### 1. 取得應用程式
 
-您可以自行打包 (參見下方開發者指南)，或使用發布頁面下載 `RenameMedia.app.zip`。
+可從 [GitHub Releases](https://github.com/houboyjacky/Rename_photo_gui/releases/latest) 下載後解壓縮。Apple Silicon 選 `macOS-arm64.zip`，Intel Mac 選 `macOS-x86_64.zip`。
 
 ### 2. 使用方法
 
@@ -60,11 +61,7 @@
 
 ### ⚠️ macOS 安全性提示
 
-首次開啟 App 可能會被 Gatekeeper 阻擋，顯示「無法打開...因為它來自未識別的開發者」。
-**解決方法**：
-1.  在 Finder 中，**按住 Control 鍵** 並點擊 `RenameMedia.app`。
-2.  選擇選單中的 **「開啟」**。
-3.  在彈出的對話框中再次點擊 **「開啟」**。
+GitHub Actions 建置的 App 使用臨時簽章，下載後首次啟動時，macOS Gatekeeper 可能要求額外確認。
 
 ---
 
@@ -74,12 +71,12 @@
 
 ### 先決條件
 - macOS 系統
-- Python 3.9+ (建議使用 3.13)
+- Python 3.13（GitHub Actions 建置版本）
 
 ### 步驟 1: 下載/Clone 專案
 ```bash
-git clone https://github.com/houboyjacky/Rename_media_gui.git
-cd Rename_media_gui
+git clone https://github.com/houboyjacky/Rename_photo_gui.git
+cd Rename_photo_gui
 ```
 
 ### 步驟 2: 一鍵打包
@@ -96,6 +93,10 @@ chmod +x scripts/build_macos.sh
 ```bash
 open dist/RenameMedia.app
 ```
+
+### GitHub Actions 發版
+
+推送 `main` 或開啟 Pull Request 時，GitHub Actions 會測試並打包 Apple Silicon 與 Intel 版本。發版時先更新 `src/version.py`，再推送對應的 `vX.Y.Z` tag。兩個架構的建置與測試通過後，GitHub Actions 會建立 Release 並附上兩份 ZIP。
 
 ---
 

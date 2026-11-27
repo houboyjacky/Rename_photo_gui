@@ -1,0 +1,81 @@
+name: Build and release macOS
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+          cache: pip
+      - name: Check version and runner
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          version="$(python -c 'from src.version import __version__; print(__version__)')"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
+          echo "APP_VERSION=$version" >> "$GITHUB_ENV"
+      - name: Build and verify bundle
+        run: |
+          ./scripts/build_macos.sh
+          test "$(lipo -archs dist/RenameMedia.app/Contents/MacOS/RenameMedia)" = "$ARCH"
+      - name: Test media processing
+        run: |
+          .venv/bin/python -m unittest discover -s tests -v
+          node --check src/web/app.js
+      - name: Archive app
+        run: ditto -c -k --sequesterRsrc --keepParent dist/RenameMedia.app "dist/RenameMedia-v$APP_VERSION-macOS-$ARCH.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: RenameMedia-${{ matrix.arch }}
+          path: dist/RenameMedia-v*-macOS-*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: RenameMedia-*
+          path: release
+          merge-multiple: true
+      - name: Publish both macOS builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          arm="release/RenameMedia-$GITHUB_REF_NAME-macOS-arm64.zip"
+          intel="release/RenameMedia-$GITHUB_REF_NAME-macOS-x86_64.zip"
+          test -s "$arm" && test -s "$intel"
+          gh release create "$GITHUB_REF_NAME" "$arm" "$intel" \
+            --verify-tag --title "$GITHUB_REF_NAME" --generate-notes

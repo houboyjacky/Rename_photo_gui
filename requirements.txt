@@ -1,11 +1,9 @@
-# TUI 美化
+# CLI and media processing
 rich
-# GUI
-customtkinter
-packaging
 Pillow
-tkinterdnd2
 
-# 打包工具
+# macOS interface
+pyobjc-framework-WebKit; sys_platform == "darwin"
+
+# Packaging
 pyinstaller
-
