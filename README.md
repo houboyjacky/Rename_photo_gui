@@ -1,9 +1,9 @@
-# Rename_media_gui (Batch Media Renamer)
+# RenameMedia (Batch Media Renamer)
 
-![License](https://img.shields.io/badge/license-MIT-blue.svg) ![Python](https://img.shields.io/badge/python-3.9+-blue.svg) ![Platform](https://img.shields.io/badge/platform-macOS-lightgrey.svg)
+![License](https://img.shields.io/badge/license-MIT-blue.svg) ![Python CI](https://img.shields.io/badge/CI%20Python-3.13-blue.svg) ![Platform](https://img.shields.io/badge/platform-macOS-lightgrey.svg)
 
 這是一個專為攝影師與整理狂設計的批次媒體重新命名工具。
-它使用強大的 **ExifTool** 讀取照片與影片的原始拍攝時間 (DateTimeOriginal)，並將檔名標準化格式，解決檔案雜亂無章的問題。
+它使用 **ExifTool** 讀取照片與影片的拍攝時間和相機型號。日期依可用的拍攝與建立時間選取，最後使用檔案修改時間。
 
 本專案已封裝為 **macOS App**，無需指令即可使用。
 
@@ -14,9 +14,9 @@
 - **多核心平行轉檔**: 自動偵測 CPU 核心數 (Max Workers = Core Count + 1) 平行處理大容量圖片。
 - **全視窗 Drag & Drop**: 在 Apple WKWebView 介面中可拖放 Finder 檔案與資料夾。拖到指定欄位可直接設定來源或輸出，拖到視窗其他位置時會優先填入尚未設定的來源欄位。
 - **智慧檔名 Skipping**: 自動跳過符合命名規則的檔案。
-- **強大元數據**: 支援 RAW檔 (ARW, NEF, CR2...), HEIC, JPG, MOV, MP4 等，精準抓取拍攝時間與相機型號。
-- **防止檔名衝突**: 自動處理重複檔名，加上流水號 (001, 002...) 且依副檔名獨立計算。
-- **安全與中斷機制**: 預設關閉子資料夾與 Dry Run，支援隨時點擊 `[中斷轉檔 / 停止執行]` 按鈕安全停止處理。
+- **媒體格式**涵蓋 RAW（ARW、NEF、CR2 等）、HEIC、JPG、MOV 與 MP4。ExifTool 負責讀取更名所需的資料。轉出 JPG 時，Pillow 需能解碼原圖。
+- **檔名衝突**會保留來源並顯示錯誤。同一批的新檔若型號、拍攝秒數與副檔名相同，會按拍攝小數秒順序分配流水號。轉檔使用本次工作清單中的照片，並保留既有 JPG，必要時加上流水號。
+- **停止執行**會取消後續工作，已完成的更名或轉檔會保留。App 預設關閉子資料夾與 Dry Run。
 
 
 ## 📂 專案結構
@@ -24,9 +24,10 @@
 本專案採用標準的 Python 專案結構，方便維護與閱讀：
 
 ```text
-/Rename_media_gui
+/Rename_photo_gui
 ├── src/                  # 原始碼目錄
 │   ├── __init__.py
+│   ├── media_filesystem.py   # 避免覆寫的更名及搬移
 │   ├── rename_media.py       # 核心邏輯 (Core Logic)
 │   ├── rename_media_gui.py   # AppKit 視窗、Finder 拖放與 WKWebView 橋接
 │   └── web/                  # 隨 App 封裝的 HTML、CSS、JavaScript
@@ -55,8 +56,8 @@
 3.  **輸出資料夾 (選填)**: 
     - 若留空，則在原資料夾內改名。
     - 若指定，則會將改名後的檔案**移動**到該資料夾。
-4.  開啟 **包含子資料夾 (Recursive)** 以包含子目錄。
-5.  建議先開啟 **模擬執行 (Dry Run)** 試跑一次，確認改名結果滿意。
+4.  開啟 **包含子資料夾 (Recursive)** 以包含子目錄。處理範圍排除隱藏項目、符號連結，以及本次位於來源內的輸出目錄和 `resize` 目錄。
+5.  開啟 **模擬執行 (Dry Run)** 可在寫入前確認更名與轉檔目標。檔案解碼及寫入結果以正式執行為準。
 6.  點擊 **開始執行**。
 
 ### ⚠️ macOS 安全性提示
@@ -84,8 +85,10 @@ cd Rename_photo_gui
 
 ```bash
 chmod +x scripts/build_macos.sh
-./scripts/build_macos.sh
+PYTHON=python3.13 ./scripts/build_macos.sh
 ```
+
+打包會從 SHA-256 驗證過的封存檔取用 ExifTool。輸出通過簽章及資源檢查後，才更新 `dist/RenameMedia.app`。
 
 ### 步驟 3: 執行
 打包完成後，應用程式位於 `dist/RenameMedia.app`。
@@ -97,6 +100,15 @@ open dist/RenameMedia.app
 ### GitHub Actions 發版
 
 推送 `main` 或開啟 Pull Request 時，GitHub Actions 會測試並打包 Apple Silicon 與 Intel 版本。發版時先更新 `src/version.py`，再推送對應的 `vX.Y.Z` tag。兩個架構的建置與測試通過後，GitHub Actions 會建立 Release 並附上兩份 ZIP。
+
+如需在本機產出 ZIP，可使用 `scripts/release.sh`。它會在暫存目錄打包 App，驗證 ZIP 後才依選項建立本機版本提交和 tag，最後把 ZIP 放入 `dist`。需要更新 `dist/RenameMedia.app` 時，使用 `scripts/build_macos.sh`。
+
+### 本機測試
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+node --test tests/test_web_bridge.cjs
+```
 
 ---
 
