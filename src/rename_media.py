@@ -19,6 +19,11 @@ from typing import List, Dict, Optional, Callable
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+if __package__:
+    from .media_filesystem import move_without_replacing
+else:
+    from media_filesystem import move_without_replacing
+
 
 # Rich Imports (CLI Only)
 try:
@@ -296,6 +301,8 @@ class MediaRenamer:
         self.stop_requested = False
         stats = {"success": 0, "skipped": 0, "failed": 0, "converted": 0}
 
+        root_path = root_path.resolve()
+        output_dir = output_dir.resolve() if output_dir else None
         
         # 1. Scan
         if progress_callback: progress_callback(0, 0, "Scanning files...")
@@ -374,26 +381,37 @@ class MediaRenamer:
                 groups[group_key].append(file_ctx)
 
             # 4. Resolve Collisions & Execute
-            total_groups = len(groups)
             processed_count = 0
             
             # Ensure output_dir exists if specified and not dry_run
-            if output_dir and not dry_run:
+            if self.stop_requested:
+                return stats
+            if output_dir and groups:
                 try:
-                    output_dir.mkdir(parents=True, exist_ok=True)
+                    if dry_run:
+                        for parent in (output_dir, *output_dir.parents):
+                            if os.path.lexists(parent):
+                                if not parent.is_dir():
+                                    raise NotADirectoryError(parent)
+                                break
+                    else:
+                        output_dir.mkdir(parents=True, exist_ok=True)
                 except OSError as e:
-                    logger.error(f"Failed to create output directory: {e}")
+                    logger.error(f"Cannot use output directory {output_dir}: {e}")
+                    stats["failed"] += sum(len(group) for group in groups.values())
                     return stats
 
             sorted_groups = sorted(groups.items())
 
-            for (base_name, group_ext), file_list in sorted_groups:
+            for (base_name, _), file_list in sorted_groups:
                 if self.stop_requested: break
                 
                 file_list.sort(key=lambda x: (x['subsec'], x['filename']))
                 count = len(file_list)
                 
                 for index, ctx in enumerate(file_list):
+                    if self.stop_requested:
+                        break
                     original_path = ctx['path']
                     ext = ctx['ext']
                     
@@ -406,31 +424,30 @@ class MediaRenamer:
                     target_parent = output_dir if output_dir else original_path.parent
                     target_path = target_parent / final_name
                     
-                    if target_path.exists() and target_path.resolve() != original_path.resolve():
-                        if not dry_run:
-                            logger.warning(f"Target exists, skipping: {target_path.name}")
-                            stats["failed"] += 1
-                            continue
+                    same_path = target_path == original_path
+                    if not same_path and os.path.lexists(target_path):
+                        logger.warning(f"Target exists, skipping: {target_path}")
+                        stats["failed"] += 1
+                        continue
 
                     processed_count += 1
                     if progress_callback:
                         progress_callback(processed_count, total, f"Renaming {original_path.name} -> {final_name}")
+                    if self.stop_requested:
+                        break
 
-                    if target_path.name == original_path.name and target_path.parent == original_path.parent:
+                    if same_path:
                         stats["skipped"] += 1
                         processed_files.append(original_path)
                     else:
                         if dry_run:
-                            action = "Check Copy" if output_dir else "Check Rename"
+                            action = "Check Move" if output_dir else "Check Rename"
                             logger.info(f"[DRY-RUN] {action}: {original_path.name} -> {target_path.name}")
                             stats["success"] += 1
                             processed_files.append(target_path)
                         else:
                             try:
-                                if output_dir:
-                                    shutil.move(str(original_path), str(target_path))
-                                else:
-                                    os.rename(original_path, target_path)
+                                move_without_replacing(original_path, target_path)
                                 stats["success"] += 1
                                 processed_files.append(target_path)
                             except OSError as e:

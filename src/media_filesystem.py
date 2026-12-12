@@ -1,0 +1,111 @@
+"""Publish media files without replacing an existing destination."""
+
+import errno
+import os
+import shutil
+import stat
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+if sys.platform == "darwin":
+    import ctypes
+
+    # sys/stdio.h and copyfile.h.
+    RENAME_EXCL = 0x00000004
+    COPYFILE_ALL = 0x0000000F
+    _libsystem = ctypes.CDLL(None, use_errno=True)
+    _rename_native = _libsystem.renamex_np
+    _rename_native.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    _rename_native.restype = ctypes.c_int
+    _copy_native = _libsystem.fcopyfile
+    _copy_native.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    _copy_native.restype = ctypes.c_int
+
+
+def _rename_exclusive(source: Path, target: Path) -> None:
+    if sys.platform == "darwin":
+        if _rename_native(os.fsencode(source), os.fsencode(target), RENAME_EXCL):
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), str(target))
+    elif os.name == "nt":
+        # Windows os.rename already fails when the target exists.
+        os.rename(source, target)
+    else:
+        os.link(source, target, follow_symlinks=False)
+        source.unlink()
+
+
+def _copy_contents(reader, writer) -> None:
+    if sys.platform == "darwin":
+        # Preserve resource forks, Finder attributes and ACLs as well as data.
+        if _copy_native(reader.fileno(), writer.fileno(), None, COPYFILE_ALL):
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+    else:
+        shutil.copyfileobj(reader, writer)
+
+
+def _copy_exclusive(source: Path, target: Path) -> None:
+    """Copy to a newly created file, leaving an existing target alone."""
+    created = None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags |= getattr(os, "O_BINARY", 0)
+    try:
+        with os.fdopen(os.open(source, flags), "rb") as reader:
+            if not stat.S_ISREG(os.fstat(reader.fileno()).st_mode):
+                raise OSError(f"Not a regular file: {source}")
+            with target.open("xb") as writer:
+                created = os.fstat(writer.fileno())
+                _copy_contents(reader, writer)
+        if sys.platform != "darwin":
+            shutil.copystat(source, target)
+    except BaseException:
+        if created is not None:
+            try:
+                if os.path.samestat(created, target.lstat()):
+                    target.unlink()
+            except FileNotFoundError:
+                pass
+        raise
+
+
+def _unlink_after_copy(source: Path, original: os.stat_result) -> None:
+    current = source.lstat()
+    if not os.path.samestat(original, current) or (
+        original.st_size, original.st_mtime_ns
+    ) != (current.st_size, current.st_mtime_ns):
+        raise OSError(f"Source changed during copy; kept both files: {source}")
+    source.unlink()
+
+
+def _rename_or_copy(source: Path, target: Path) -> bool:
+    """Publish on the same volume and return whether a rename was possible."""
+    try:
+        _rename_exclusive(source, target)
+    except OSError as error:
+        if error.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS}:
+            raise
+        _copy_exclusive(source, target)
+        return False
+    return True
+
+
+def move_without_replacing(source: Path, target: Path) -> None:
+    """Move a regular file, keeping the source if publishing the copy fails."""
+    original = source.lstat()
+    if not stat.S_ISREG(original.st_mode):
+        raise OSError(f"Not a regular file: {source}")
+
+    try:
+        if _rename_or_copy(source, target):
+            return
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+        # Finish copying on the target volume before publishing the filename.
+        with TemporaryDirectory(prefix=".rename-media-", dir=target.parent) as staging:
+            staged = Path(staging) / "media"
+            _copy_exclusive(source, staged)
+            _rename_or_copy(staged, target)
+    _unlink_after_copy(source, original)
