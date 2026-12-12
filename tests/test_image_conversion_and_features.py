@@ -34,6 +34,7 @@ class TestNewFeatures(unittest.TestCase):
     def test_is_already_renamed(self):
         self.assertTrue(MediaRenamer.is_already_renamed("CanonEOSR5_20260802_100000.JPG"))
         self.assertTrue(MediaRenamer.is_already_renamed("iPhone13_20260802_100000_001.JPG"))
+        self.assertTrue(MediaRenamer.is_already_renamed("iPhone13_20260802_100000_1000.JPG"))
         self.assertFalse(MediaRenamer.is_already_renamed("IMG_1234.JPG"))
         self.assertFalse(MediaRenamer.is_already_renamed("DSC0001.NEF"))
 

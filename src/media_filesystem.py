@@ -23,6 +23,18 @@ if sys.platform == "darwin":
     _copy_native.restype = ctypes.c_int
 
 
+def prepare_directory(directory: Path, dry_run: bool) -> None:
+    """Create a directory, or check existing path components during a preview."""
+    if not dry_run:
+        directory.mkdir(parents=True, exist_ok=True)
+        return
+    for parent in (directory, *directory.parents):
+        if os.path.lexists(parent):
+            if not parent.is_dir():
+                raise NotADirectoryError(parent)
+            return
+
+
 def _rename_exclusive(source: Path, target: Path) -> None:
     if sys.platform == "darwin":
         if _rename_native(os.fsencode(source), os.fsencode(target), RENAME_EXCL):
