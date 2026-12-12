@@ -2,15 +2,11 @@ import unittest
 import shutil
 import tempfile
 from pathlib import Path
-import sys
-import os
+from unittest.mock import patch
 from PIL import Image
 
-# Add src to path
-project_root = Path(__file__).parent.parent
-sys.path.append(str(project_root / "src"))
+from src.rename_media import MediaRenamer
 
-from rename_media import MediaRenamer
 def clean_path_input(raw_str: str) -> str:
     """Standalone tester for path input sanitization logic."""
     if not raw_str:
@@ -85,12 +81,13 @@ class TestNewFeatures(unittest.TestCase):
         img.save(img_path, 'JPEG', quality=90)
         
         # Run conversion
-        stats = self.renamer.run_rename(
-            self.test_dir, 
-            convert_image=True, 
-            max_long_edge=1920, 
-            jpeg_quality=85
-        )
+        with patch.object(self.renamer, "get_metadata_batch", return_value={}):
+            stats = self.renamer.run_rename(
+                self.test_dir,
+                convert_image=True,
+                max_long_edge=1920,
+                jpeg_quality=85,
+            )
         self.assertEqual(stats["converted"], 1)
         
         # Check original file exists in local dir

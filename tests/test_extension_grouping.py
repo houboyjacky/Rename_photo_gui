@@ -3,14 +3,8 @@ import unittest
 import shutil
 import tempfile
 from pathlib import Path
-import sys
-import os
 
-# Add src to path
-project_root = Path(__file__).parent.parent
-sys.path.append(str(project_root / "src"))
-
-from rename_media import MediaRenamer
+from src.rename_media import MediaRenamer
 
 class TestExtensionGrouping(unittest.TestCase):
     def setUp(self):
@@ -48,11 +42,12 @@ class TestExtensionGrouping(unittest.TestCase):
         self.renamer.get_metadata_batch = lambda files, **kwargs: mock_meta
         
         # Run
-        self.renamer.run_rename(self.test_dir, recursive=False, dry_run=False)
+        stats = self.renamer.run_rename(self.test_dir, recursive=False, dry_run=False)
         
         # Check
         actual_names = sorted([f.name for f in self.test_dir.iterdir()])
-        print("Actual files:", actual_names)
+        self.assertEqual(stats, {"success": 6, "skipped": 0, "failed": 0, "converted": 0})
+        self.assertEqual(len(actual_names), 6)
         
         # Time 1 (Multiples) -> Should have suffixes
         self.assertIn("Cam_20260215_000000_001.jpg", actual_names)

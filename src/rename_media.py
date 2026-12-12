@@ -13,7 +13,9 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import unicodedata
+from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path
@@ -57,6 +59,8 @@ SUPPORTED_EXTENSIONS = {
     '.MP4', '.MOV'
 }
 PHOTO_EXTENSIONS = SUPPORTED_EXTENSIONS - {'.MP4', '.MOV'}
+METADATA_BATCH_SIZE = 50
+METADATA_TIMEOUT_SECONDS = 120
 
 
 DATE_TAGS = [
@@ -143,11 +147,14 @@ class MediaRenamer:
         if self.is_bundled():
             bundle_dir = sys._MEIPASS
             exiftool_path = os.path.join(bundle_dir, 'exiftool_dist', 'exiftool')
-            if os.path.exists(exiftool_path):
-                return ['perl', exiftool_path]
-        
-        if shutil.which('exiftool'):
-            return ['exiftool']
+            perl = "/usr/bin/perl" if sys.platform == "darwin" else shutil.which("perl")
+            if perl and os.path.isfile(perl) and os.path.isfile(exiftool_path):
+                # The bundled tool should not load user ExifTool configuration.
+                return [perl, exiftool_path, "-config", ""]
+
+        exiftool = shutil.which("exiftool")
+        if exiftool:
+            return [str(Path(exiftool).absolute())]
         return []
 
     def check_exiftool(self) -> bool:
@@ -180,108 +187,109 @@ class MediaRenamer:
                 logger.warning(f"Cannot scan {directory}: {error}")
         return files
 
-    def get_metadata_batch(self, files: List[Path], batch_size: int = 50, progress_callback: Optional[Callable] = None) -> Dict[str, Dict]:
+    def _run_exiftool(self, cmd):
+        startupinfo = None
+        if os.name == "nt":
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        deadline = time.monotonic() + METADATA_TIMEOUT_SECONDS
+        with subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding="utf-8", errors="replace", startupinfo=startupinfo,
+        ) as process:
+            try:
+                while not self.stop_requested:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(cmd, METADATA_TIMEOUT_SECONDS)
+                    try:
+                        stdout, stderr = process.communicate(timeout=min(remaining, 0.25))
+                        return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+                    except subprocess.TimeoutExpired:
+                        continue
+                return None
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+    def get_metadata_batch(self, files: List[Path], batch_size: int = METADATA_BATCH_SIZE,
+                           progress_callback: Optional[Callable] = None) -> Dict[str, Dict]:
         """Batch retrieve metadata using ExifTool."""
         metadata_map = {}
         total = len(files)
         base_cmd = self.get_exiftool_cmd()
-        
         if not base_cmd:
+            logger.error("ExifTool is not available")
             return {}
 
-        processed = 0
         for i in range(0, total, batch_size):
-            if self.stop_requested: break
-            
+            if self.stop_requested:
+                break
             batch = files[i : i + batch_size]
-            batch_paths = [str(f) for f in batch]
-            # Add -n for numeric output (prevents date formatting issues), -j for JSON
-            cmd = base_cmd + ['-j', '-n'] + batch_paths
-            
-            try:
-                # Disable window creation on Windows
-                startupinfo = None
-                if os.name == 'nt':
-                     startupinfo = subprocess.STARTUPINFO()
-                     startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            # Path.absolute keeps parent traversal through links for the OS to resolve.
+            batch_paths = [str(Path(path).absolute()) for path in batch]
+            requested = {os.path.normcase(path): path for path in batch_paths}
+            cmd = [*base_cmd, "-j", "-n", "--", *batch_paths]
 
-                result = subprocess.run(
-                    cmd, 
-                    capture_output=True, 
-                    text=True, 
-                    check=False,
-                    startupinfo=startupinfo
-                )
-                
-                if result.stdout.strip():
-                    try:
-                        meta_list = json.loads(result.stdout)
-                        for entry in meta_list:
-                            source_file = entry.get('SourceFile')
-                            if source_file:
-                                abs_path = str(Path(source_file).resolve())
-                                metadata_map[abs_path] = entry
-                    except json.JSONDecodeError:
-                        pass
-            except Exception as e:
-                logger.error(f"Exiftool batch failed: {e}")
-            
-            processed += len(batch)
+            try:
+                result = self._run_exiftool(cmd)
+                if result is None:
+                    break
+                if result.returncode:
+                    reason = result.stderr.strip().splitlines()[:1]
+                    logger.warning(f"ExifTool exited with code {result.returncode}: {''.join(reason)[:500]}")
+                records = json.loads(result.stdout)
+                if not isinstance(records, list):
+                    raise ValueError("expected a JSON list")
+                for entry in records:
+                    source_file = entry.get("SourceFile") if isinstance(entry, dict) else None
+                    if isinstance(source_file, str):
+                        requested_path = requested.get(os.path.normcase(str(Path(source_file).absolute())))
+                        if requested_path is not None:
+                            metadata_map[str(Path(requested_path).resolve())] = entry
+            except subprocess.TimeoutExpired:
+                logger.error(f"ExifTool timed out after {METADATA_TIMEOUT_SECONDS:g}s for a batch of {len(batch)} files")
+            except (OSError, ValueError) as error:
+                logger.error(f"ExifTool batch failed: {error}")
+
             if progress_callback:
-                progress_callback(processed, total, "Extracting Metadata...")
-                
+                progress_callback(i + len(batch), total, "Extracting Metadata...")
         return metadata_map
 
     def parse_date(self, meta: Dict, timezone_offset: Optional[str] = None) -> Optional[str]:
-        """Parse the best available date from metadata."""
-        date_val = None
+        """Use the first valid capture timestamp, then the file's modification date."""
         for tag in DATE_TAGS:
-            if tag == 'SubSecTimeOriginal': continue # Handled separately for sorting
-            if tag in meta and meta[tag]:
-                date_val = str(meta[tag]).strip()
-                break
-        
-        if not date_val: return None
-
-        # Clean string: keep digits, :, +, -, space
-        cleaned_val = re.sub(r'[^\d:+\- ]', '', date_val)
-        formats = ["%Y:%m:%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"]
-        
-        dt_obj = None
-        for fmt in formats:
+            if tag == "SubSecTimeOriginal":
+                continue
+            raw = str(meta.get(tag) or "").strip()
+            if re.match(r"^[0-9]{14}(?![0-9])", raw):
+                value, fmt = raw[:14], "%Y%m%d%H%M%S"
+            elif len(raw) >= 19:
+                value = raw[:19].replace("T", " ")
+                fmt = "%Y-%m-%d %H:%M:%S" if value[4] == "-" else "%Y:%m:%d %H:%M:%S"
+            else:
+                continue
             try:
-                if len(cleaned_val) >= 19:
-                     dt_obj = datetime.strptime(cleaned_val[:19], fmt)
-                     break
+                return datetime.strptime(value, fmt).strftime("%Y%m%d_%H%M%S")
             except ValueError:
                 continue
-                
-        # Fallback for "YYYYMMDDHHMMSS"
-        if not dt_obj and len(cleaned_val) >= 14:
-            try: 
-                 dt_obj = datetime.strptime(cleaned_val[:14], "%Y%m%d%H%M%S")
-            except ValueError: pass
+        return None
 
-        if not dt_obj: return None
-        return dt_obj.strftime("%Y%m%d_%H%M%S")
+    @staticmethod
+    def _subseconds(meta):
+        raw = str(meta.get("SubSecTimeOriginal") or "")
+        fraction = re.search(r"\.([0-9]+)", raw)
+        digits = fraction.group(1) if fraction else (raw if re.fullmatch(r"[0-9]+", raw) else "")
+        return int(digits[:9].ljust(9, "0"))
 
     def get_model_name(self, meta: Dict) -> str:
         """Extract and sanitize device model name."""
-        def sanitize(s):
-            if not s: return "UnknownModel"
-            # Allow A-Z, a-z, 0-9, -, _
-            c = re.sub(r'[^A-Za-z0-9_-]', '_', s)
-            c = re.sub(r'_+', '_', c).strip('_')
-            return c[:32] if c else "UnknownModel"
-
-        model = str(meta.get('Model', '')).strip()
-        if not model: model = str(meta.get('CameraModelName', '')).strip()
-        if not model:
-            make = str(meta.get('Make', '')).strip()
-            mod = str(meta.get('Model', '')).strip()
-            if make or mod: model = f"{make}_{mod}"
-            
-        return sanitize(model)
+        for tag in ("Model", "CameraModelName", "Make"):
+            value = str(meta.get(tag) or "").strip()
+            if value:
+                model = re.sub(r"[^A-Za-z0-9-]+", "_", value).strip("_")
+                return model[:32] or "UnknownModel"
+        return "UnknownModel"
 
     def stop(self):
         """Signal the renamer to cancel/stop the ongoing process."""
@@ -334,76 +342,33 @@ class MediaRenamer:
 
         total = len(pending_renames)
         if total:
-            # 2. Metadata extraction
+            # Extract and discard full EXIF records one batch at a time.
             if progress_callback:
                 progress_callback(0, total, f"Extracting Metadata for {total} files...")
-            meta_db = self.get_metadata_batch(pending_renames, batch_size=50, progress_callback=progress_callback)
-            
-            # 3. Group files by Base Name
-            groups = {} 
-
-            if progress_callback:
-                progress_callback(0, total, "Analyzing dates and grouping...")
-
-            for fpath in pending_renames:
+            groups = defaultdict(list)
+            for start in range(0, total, METADATA_BATCH_SIZE):
                 if self.stop_requested:
                     break
-                
-                fpath_abs = str(fpath.resolve())
-                meta = meta_db.get(fpath_abs)
-                
-                if not meta:
-                    logger.warning(f"No metadata: {fpath.name}")
-                    stats["failed"] += 1
-                    if local_conversion:
-                        processed_files.append(fpath)
-                    continue
+                batch = pending_renames[start : start + METADATA_BATCH_SIZE]
+                metadata = self.get_metadata_batch(batch)
+                if self.stop_requested:
+                    break
+                for path in batch:
+                    meta = metadata.get(str(path), {})
+                    error = meta.get("Error")
+                    date = self.parse_date(meta, timezone_offset) if not error else None
+                    if date is None:
+                        reason = error or ("No usable date" if meta else "No metadata")
+                        logger.warning(f"{path}: {reason}")
+                        stats["failed"] += 1
+                        if local_conversion:
+                            processed_files.append(path)
+                        continue
+                    base_name = f"{self.get_model_name(meta)}_{date}"
+                    groups[base_name, path.suffix.lower()].append((path, self._subseconds(meta)))
+                if progress_callback:
+                    progress_callback(start + len(batch), total, "Extracting Metadata...")
 
-                # Date determination
-                date_str = self.parse_date(meta, timezone_offset)
-                
-                # Fallback to FileModifyDate
-                if not date_str and 'FileModifyDate' in meta:
-                     raw = str(meta['FileModifyDate'])
-                     clean = re.sub(r'[^\d]', '', raw)[:14]
-                     if len(clean) >= 14:
-                         date_str = f"{clean[:8]}_{clean[8:]}"
-
-                if not date_str:
-                    logger.error(f"No date found: {fpath.name}")
-                    stats["failed"] += 1
-                    if local_conversion:
-                        processed_files.append(fpath)
-                    continue
-
-                # Model Name
-                model_name = self.get_model_name(meta)
-                base_name = f"{model_name}_{date_str}"
-                
-                # Sort Key
-                subsec = str(meta.get('SubSecTimeOriginal', '0'))
-                try:
-                    subsec_int = int(re.sub(r'[^\d]', '', subsec)[:9]) 
-                except:
-                    subsec_int = 0
-                
-                file_ctx = {
-                    'path': fpath,
-                    'ext': fpath.suffix,
-                    'subsec': subsec_int,
-                    'filename': fpath.name
-                }
-                
-                group_key = (base_name, fpath.suffix.lower())
-                
-                if group_key not in groups:
-                    groups[group_key] = []
-                groups[group_key].append(file_ctx)
-
-            # 4. Resolve Collisions & Execute
-            processed_count = 0
-            
-            # Ensure output_dir exists if specified and not dry_run
             if self.stop_requested:
                 return stats
             if output_dir and groups:
@@ -414,28 +379,18 @@ class MediaRenamer:
                     stats["failed"] += sum(len(group) for group in groups.values())
                     return stats
 
-            sorted_groups = sorted(groups.items())
-
-            for (base_name, _), file_list in sorted_groups:
+            processed_count = 0
+            for (base_name, _), group in sorted(groups.items()):
                 if self.stop_requested:
                     break
-                
-                file_list.sort(key=lambda x: (x['subsec'], x['filename']))
-                count = len(file_list)
-                
-                for index, ctx in enumerate(file_list):
+
+                group.sort(key=lambda item: (item[1], item[0].name, item[0]))
+                for sequence, (original_path, _) in enumerate(group, start=1):
                     if self.stop_requested:
                         break
-                    original_path = ctx['path']
-                    ext = ctx['ext']
-                    
-                    if count > 1:
-                        seq = index + 1
-                        final_name = f"{base_name}_{seq:03d}{ext}"
-                    else:
-                        final_name = f"{base_name}{ext}"
-                        
-                    target_parent = output_dir if output_dir else original_path.parent
+                    suffix = f"_{sequence:03d}" if len(group) > 1 else ""
+                    final_name = f"{base_name}{suffix}{original_path.suffix}"
+                    target_parent = output_dir or original_path.parent
                     target_path = target_parent / final_name
                     
                     same_path = target_path == original_path
@@ -455,22 +410,22 @@ class MediaRenamer:
                     if same_path:
                         stats["skipped"] += 1
                         processed_files.append(original_path)
-                    else:
+                        continue
+
+                    try:
                         if dry_run:
                             action = "Check Move" if output_dir else "Check Rename"
-                            logger.info(f"[DRY-RUN] {action}: {original_path.name} -> {target_path.name}")
-                            stats["success"] += 1
-                            processed_files.append(target_path)
+                            logger.info(f"[DRY-RUN] {action}: {original_path} -> {target_path}")
                         else:
-                            try:
-                                move_without_replacing(original_path, target_path)
-                                stats["success"] += 1
-                                processed_files.append(target_path)
-                            except OSError as e:
-                                logger.error(f"Operation failed {original_path.name}: {e}")
-                                stats["failed"] += 1
-                                if local_conversion and original_path.is_file() and not original_path.is_symlink():
-                                    processed_files.append(original_path)
+                            move_without_replacing(original_path, target_path)
+                    except OSError as error:
+                        logger.error(f"Operation failed {original_path}: {error}")
+                        stats["failed"] += 1
+                        if local_conversion and original_path.is_file() and not original_path.is_symlink():
+                            processed_files.append(original_path)
+                        continue
+                    stats["success"] += 1
+                    processed_files.append(target_path)
         else:
             logger.info("[資訊] 所有檔案已符合命名規則，跳過 Rename 步驟。")
 
@@ -571,7 +526,7 @@ def main():
     parser.add_argument('--no-recursive', action='store_false', dest='recursive')
     parser.add_argument('--dry-run', action='store_true', help="Preview changes")
     parser.add_argument('--verbose', '-v', action='store_true')
-    parser.add_argument('--timezone-offset', type=str, help="Force time offset")
+    parser.add_argument('--timezone-offset', type=str, help="Reserved for compatibility. Capture time is used as recorded.")
     parser.add_argument('--ext', nargs='+', help="Limit extensions")
     
     args = parser.parse_args()
@@ -589,7 +544,7 @@ def main():
             level=logging.DEBUG if args.verbose else logging.INFO,
             format="%(message)s",
             datefmt="[%X]",
-            handlers=[RichHandler(console=console, rich_tracebacks=True, show_path=False, markup=True)]
+            handlers=[RichHandler(console=console, rich_tracebacks=True, show_path=False)]
         )
     else:
         logging.basicConfig(level=logging.INFO)
@@ -601,15 +556,20 @@ def main():
         sys.exit(1)
 
     root = Path(args.root_path).resolve()
-    if not root.exists():
-        logging.error(f"Path not found: {root}")
+    if not root.is_dir():
+        logging.error(f"Not a readable directory path: {root}")
         sys.exit(1)
 
-    # CLI Progress Wrapper
+    options = {
+        "recursive": args.recursive,
+        "dry_run": args.dry_run,
+        "timezone_offset": args.timezone_offset,
+        "extensions": args.ext,
+    }
     if HAVE_RICH:
         with Progress(
             SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
+            TextColumn("{task.description}", style="progress.description", markup=False),
             BarColumn(),
             TaskProgressColumn(),
             console=console
@@ -619,14 +579,7 @@ def main():
             def cli_callback(current, total, message):
                 progress.update(task_id, description=message, completed=current, total=total if total > 0 else None)
             
-            stats = renamer.run_rename(
-                root, 
-                args.recursive, 
-                args.dry_run, 
-                args.timezone_offset, 
-                args.ext,
-                progress_callback=cli_callback
-            )
+            stats = renamer.run_rename(root, progress_callback=cli_callback, **options)
             
         # Summary
         table = Table(title="Execution Summary", show_header=True, header_style="bold magenta")
@@ -644,10 +597,7 @@ def main():
             else:
                 print(f"{m}")
         
-        stats = renamer.run_rename(
-            root, args.recursive, args.dry_run, 
-            args.timezone_offset, args.ext, simple_callback
-        )
+        stats = renamer.run_rename(root, progress_callback=simple_callback, **options)
         print(f"Done. Stats: {stats}")
 
 if __name__ == "__main__":
