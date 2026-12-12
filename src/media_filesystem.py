@@ -5,6 +5,7 @@ import os
 import shutil
 import stat
 import sys
+from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -14,6 +15,8 @@ if sys.platform == "darwin":
     # sys/stdio.h and copyfile.h.
     RENAME_EXCL = 0x00000004
     COPYFILE_ALL = 0x0000000F
+    # sys/unistd.h. Python's pathconf_names does not expose this Darwin selector.
+    PC_CASE_SENSITIVE = 11
     _libsystem = ctypes.CDLL(None, use_errno=True)
     _rename_native = _libsystem.renamex_np
     _rename_native.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
@@ -33,6 +36,52 @@ def prepare_directory(directory: Path, dry_run: bool) -> None:
             if not parent.is_dir():
                 raise NotADirectoryError(parent)
             return
+
+
+def volume_ignores_case(directory: Path) -> bool:
+    """Query the target volume without creating a file during a preview."""
+    if sys.platform != "darwin":
+        return os.path.normcase("A") == os.path.normcase("a")
+
+    for candidate in (directory, *directory.parents):
+        try:
+            return os.pathconf(candidate, PC_CASE_SENSITIVE) == 0
+        except FileNotFoundError:
+            continue
+        except OSError:
+            break
+    # Keep names distinct if the volume does not report its behavior.
+    return False
+
+
+def _directory_identity(directory: Path):
+    try:
+        info = directory.lstat()
+    except OSError:
+        return None
+    if stat.S_ISDIR(info.st_mode) and info.st_ino:
+        return info.st_dev, info.st_ino
+    return None
+
+
+def exclude_output_files(files, root: Path, *directories):
+    """Exclude actual output subtrees even if their spelling differs."""
+    identity = lru_cache(maxsize=None)(_directory_identity)
+    output_paths = {directory for directory in directories if directory is not None and directory != root}
+    output_ids = {identity(directory) for directory in output_paths}
+    output_ids.difference_update((None, identity(root)))
+    if not output_ids and not any(root in path.parents for path in output_paths):
+        return files
+
+    def inside_output(path):
+        for parent in path.parents:
+            if parent == root:
+                break
+            if parent in output_paths or (output_ids and identity(parent) in output_ids):
+                return True
+        return False
+
+    return [path for path in files if not inside_output(path)]
 
 
 def _rename_exclusive(source: Path, target: Path) -> None:

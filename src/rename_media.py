@@ -18,14 +18,25 @@ import unicodedata
 from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import List, Dict, Optional, Callable
 
 if __package__:
-    from .media_filesystem import move_without_replacing, prepare_directory
+    from .media_filesystem import (
+        exclude_output_files,
+        move_without_replacing,
+        prepare_directory,
+        volume_ignores_case,
+    )
 else:
-    from media_filesystem import move_without_replacing, prepare_directory
+    from media_filesystem import (
+        exclude_output_files,
+        move_without_replacing,
+        prepare_directory,
+        volume_ignores_case,
+    )
 
 
 # Rich Imports (CLI Only)
@@ -318,6 +329,13 @@ class MediaRenamer:
 
         root_path = root_path.resolve()
         output_dir = output_dir.resolve() if output_dir else None
+        if output_dir is not None and output_dir != root_path:
+            try:
+                if output_dir.samefile(root_path):
+                    output_dir = root_path
+            except OSError:
+                # An output directory that does not exist yet is valid.
+                pass
         resize_dir = (output_dir or root_path) / "resize"
         
         # 1. Scan
@@ -325,8 +343,7 @@ class MediaRenamer:
             progress_callback(0, 0, "Scanning files...")
         files = self.get_files(root_path, recursive, extensions)
         if recursive:
-            excluded = {path for path in (output_dir, resize_dir) if path and root_path in path.parents}
-            files = [path for path in files if excluded.isdisjoint(path.parents)]
+            files = exclude_output_files(files, root_path, output_dir, resize_dir)
         if self.stop_requested or not files:
             return stats
 
@@ -380,6 +397,8 @@ class MediaRenamer:
                     return stats
 
             processed_count = 0
+            preview_paths = set()
+            ignores_case = lru_cache(maxsize=None)(volume_ignores_case)
             for (base_name, _), group in sorted(groups.items()):
                 if self.stop_requested:
                     break
@@ -392,10 +411,13 @@ class MediaRenamer:
                     final_name = f"{base_name}{suffix}{original_path.suffix}"
                     target_parent = output_dir or original_path.parent
                     target_path = target_parent / final_name
-                    
+                    preview_path = target_path
+                    if dry_run and ignores_case(target_parent):
+                        preview_path = target_parent / final_name.lower()
+
                     same_path = target_path == original_path
-                    if not same_path and os.path.lexists(target_path):
-                        logger.warning(f"Target exists, skipping: {target_path}")
+                    if not same_path and (os.path.lexists(target_path) or preview_path in preview_paths):
+                        logger.warning(f"Target conflicts with an existing or planned file, skipping: {target_path}")
                         stats["failed"] += 1
                         if local_conversion:
                             processed_files.append(original_path)
@@ -416,6 +438,7 @@ class MediaRenamer:
                         if dry_run:
                             action = "Check Move" if output_dir else "Check Rename"
                             logger.info(f"[DRY-RUN] {action}: {original_path} -> {target_path}")
+                            preview_paths.add(preview_path)
                         else:
                             move_without_replacing(original_path, target_path)
                     except OSError as error:

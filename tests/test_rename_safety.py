@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from src.media_filesystem import volume_ignores_case
 from src.rename_media import MediaRenamer
 
 
@@ -16,9 +17,9 @@ class RenameSafetyTests(unittest.TestCase):
         self.output = self.root / "output"
         self.renamer = MediaRenamer()
         self.target = self.output / "Camera_20261127_090504.jpg"
-        metadata = patch.object(self.renamer, "get_metadata_batch", side_effect=self.metadata)
-        metadata.start()
-        self.addCleanup(metadata.stop)
+        metadata_patch = patch.object(self.renamer, "get_metadata_batch", side_effect=self.metadata)
+        self.read_metadata = metadata_patch.start()
+        self.addCleanup(metadata_patch.stop)
 
     @staticmethod
     def metadata(files, **kwargs):
@@ -68,3 +69,86 @@ class RenameSafetyTests(unittest.TestCase):
         self.assertEqual(stats["success"], 1)
         self.assertTrue((self.root / "1.jpg").exists())
         self.assertTrue(self.source.exists())
+
+    def test_preview_reserves_case_conflicts_only_on_case_insensitive_destinations(self):
+        other = self.root / "second.jpg"
+        other.write_bytes(b"second")
+        probe = self.root / "CaseProbe"
+        probe.touch()
+        ignores_case = probe.with_name("caseprobe").exists()
+        self.assertEqual(volume_ignores_case(self.output), ignores_case)
+
+        def metadata(files):
+            result = self.metadata(files)
+            if str(other) in result:
+                result[str(other)]["Model"] = "camera"
+            return result
+
+        self.read_metadata.side_effect = metadata
+        preview = self.renamer.run_rename(self.root, dry_run=True, output_dir=self.output)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.source.read_bytes(), b"source")
+        self.assertEqual(other.read_bytes(), b"second")
+
+        actual = self.renamer.run_rename(self.root, output_dir=self.output)
+        self.assertEqual(preview, actual)
+        self.assertEqual(actual["success"], 1 if ignores_case else 2)
+        self.assertEqual(actual["failed"], 1 if ignores_case else 0)
+        self.assertEqual(self.target.read_bytes(), b"source")
+        other_location = other if ignores_case else self.output / "camera_20261127_090504.jpg"
+        self.assertEqual(other_location.read_bytes(), b"second")
+
+    def test_limiting_collisions_to_the_actual_target_directory(self):
+        folders = [self.root / "first", self.root / "second"]
+        for folder in folders:
+            folder.mkdir()
+        self.source.unlink()
+        first = folders[0] / "first.jpg"
+        second = folders[1] / "second.jpg"
+        first.write_bytes(b"first")
+        second.write_bytes(b"second")
+
+        def metadata(files):
+            result = self.metadata(files)
+            result[str(second)]["Model"] = "camera"
+            return result
+
+        self.read_metadata.side_effect = metadata
+        preview = self.renamer.run_rename(self.root, recursive=True, dry_run=True)
+        actual = self.renamer.run_rename(self.root, recursive=True)
+        self.assertEqual(preview, actual)
+        self.assertEqual(actual["success"], 2)
+        self.assertEqual(actual["failed"], 0)
+
+    def test_recursive_scan_excludes_output_and_resize_by_directory_identity(self):
+        self.output.mkdir()
+        alias = self.output.with_name("OUTPUT")
+        if not alias.exists():
+            self.skipTest("Requires a case-insensitive filesystem")
+        resize = self.root / "Resize"
+        resize.mkdir()
+        generated = resize / "old.jpg"
+        previous = self.output / "keep.jpg"
+        generated.write_bytes(b"old thumbnail")
+        previous.write_bytes(b"prior export")
+
+        preview = self.renamer.run_rename(self.root, recursive=True, dry_run=True, output_dir=alias)
+        self.assertEqual(preview["success"], 2)
+        self.assertNotIn(previous, self.read_metadata.call_args.args[0])
+
+        preview = self.renamer.run_rename(
+            self.root, recursive=True, dry_run=True, output_dir=self.root.with_name(self.root.name.upper()),
+        )
+        self.assertEqual(preview["success"], 2)
+        self.assertNotIn(generated, self.read_metadata.call_args.args[0])
+        self.assertIn(self.source, self.read_metadata.call_args.args[0])
+        self.assertEqual(previous.read_bytes(), b"prior export")
+        self.assertEqual(generated.read_bytes(), b"old thumbnail")
+
+    def test_output_parent_does_not_exclude_source_tree(self):
+        subdirectory = self.root / "input"
+        subdirectory.mkdir()
+        self.source.rename(subdirectory / self.source.name)
+        result = self.renamer.run_rename(subdirectory, recursive=True, output_dir=self.root)
+        self.assertEqual(result["success"], 1)
+        self.assertEqual((self.root / "Camera_20261127_090504.jpg").read_bytes(), b"source")
