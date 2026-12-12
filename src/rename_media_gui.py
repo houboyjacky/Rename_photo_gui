@@ -3,9 +3,10 @@
 
 import json
 import logging
-import queue
 import sys
 import threading
+from collections import deque
+from collections.abc import Mapping
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -25,25 +26,69 @@ from WebKit import (
     WKWebView, WKWebViewConfiguration,
 )
 
-from rename_media import MediaRenamer, logger
-from version import __version__
+if __package__:
+    from .rename_media import MediaRenamer, logger
+    from .version import __version__
+else:
+    from rename_media import MediaRenamer, logger
+    from version import __version__
 
 
 def folder_path(value):
     """Accept Finder paths, file URLs and files whose parent is the target."""
-    expanded = Path(value).expanduser()
-    if expanded.exists():
-        return expanded.parent if expanded.is_file() else expanded
-    value = value.strip()
-    if len(value) > 1 and value[0] == value[-1] and value[0] in "'\"":
-        value = value[1:-1]
-    if value.startswith("file://"):
-        url = urlsplit(value)
-        if url.netloc not in ("", "localhost"):
-            raise ValueError("請輸入本機資料夾路徑。")
-        value = unquote(url.path)
+    if not value.strip() or "\0" in value:
+        raise ValueError("請輸入有效的資料夾路徑。")
     path = Path(value).expanduser()
+    if not path.exists():
+        value = value.strip()
+        if len(value) > 1 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        if value.lower().startswith("file:"):
+            url = urlsplit(value)
+            if url.netloc.lower() not in ("", "localhost") or not url.path.startswith("/") or url.query or url.fragment:
+                raise ValueError("請輸入含絕對路徑的本機 file URL。")
+            value = unquote(url.path, errors="strict")
+        if not value.strip() or "\0" in value:
+            raise ValueError("請輸入有效的資料夾路徑。")
+        path = Path(value).expanduser()
     return path.parent if path.is_file() else path
+
+
+class JobEvents:
+    """Bound pending diagnostics while preserving the job's final state."""
+
+    def __init__(self, log_limit=1200):
+        self.logs = deque(maxlen=log_limit)
+        self.progress = None
+        self.outcome = None
+        self.omitted = 0
+        self.lock = threading.Lock()
+
+    def put(self, event):
+        with self.lock:
+            if event["type"] == "log":
+                if len(self.logs) == self.logs.maxlen:
+                    self.omitted += 1
+                self.logs.append(event)
+            elif event["type"] == "progress":
+                self.progress = event
+            else:
+                self.outcome = event
+
+    def drain(self):
+        with self.lock:
+            batch = []
+            if self.omitted:
+                batch.append({"type": "log", "text": f"已省略 {self.omitted} 筆較早的紀錄。"})
+                self.omitted = 0
+            batch.extend(self.logs.popleft() for _ in range(min(300, len(self.logs))))
+            if self.progress is not None:
+                batch.append(self.progress)
+                self.progress = None
+            if not self.logs and self.outcome is not None:
+                batch.append(self.outcome)
+                self.outcome = None
+            return batch
 
 
 class QueueHandler(logging.Handler):
@@ -53,7 +98,8 @@ class QueueHandler(logging.Handler):
         self.setFormatter(logging.Formatter("%(asctime)s  %(message)s", datefmt="%H:%M:%S"))
 
     def emit(self, record):
-        self.events.put({"type": "log", "text": self.format(record)})
+        text = self.format(record)
+        self.events.put({"type": "log", "text": text if len(text) <= 4000 else text[:3999] + "…"})
 
 
 class DropWebView(WKWebView):
@@ -83,9 +129,12 @@ class DropWebView(WKWebView):
         urls = sender.draggingPasteboard().readObjectsForClasses_options_(
             [NSURL], {NSPasteboardURLReadingFileURLsOnlyKey: True}
         )
-        if not urls:
+        value = urls[0].path() if urls else None
+        if not value:
             return False
-        path = Path(str(urls[0].path()))
+        path = Path(value)
+        if not path.exists():
+            return False
         folder = path if path.is_dir() else path.parent
         self.controller.send([{"type": "drop", "path": str(folder), **self.drag_position(sender)}])
         return True
@@ -98,7 +147,7 @@ class DropWebView(WKWebView):
 
 class AppController(NSObject):
     def applicationDidFinishLaunching_(self, notification):
-        self.events = queue.Queue()
+        self.events = JobEvents()
         self.renamer = MediaRenamer()
         self.running = False
         self.cancelled = threading.Event()
@@ -201,13 +250,23 @@ class AppController(NSObject):
         if not frame.isMainFrame() or not self.is_app_page(frame.request().URL()):
             return
         body = message.body()
-        action = body["action"]
+        if not isinstance(body, Mapping):
+            logger.warning("Ignored an invalid RenameMedia message")
+            return
+        action = body.get("action")
         if action == "ready":
             self.send([{"type": "ready", "available": self.has_exiftool}])
         elif action == "browse" and not self.running and self.panel is None:
-            self.browse(body["field"])
-        elif action == "start" and not self.running and self.panel is None and self.has_exiftool:
-            self.start(body)
+            field = body.get("field")
+            if field in ("source", "output"):
+                self.browse(field)
+        elif action == "start":
+            if not self.has_exiftool:
+                self.send([{"type": "error", "text": "找不到 ExifTool，無法開始處理。"}])
+            elif self.running or self.panel is not None:
+                self.send([{"type": "error", "text": "目前無法開始。請關閉選擇視窗或等待處理完成。"}])
+            else:
+                self.start(body)
         elif action == "stop" and self.running and not self.cancelled.is_set():
             self.cancelled.set()
             self.renamer.stop()
@@ -231,8 +290,20 @@ class AppController(NSObject):
 
     @objc.python_method
     def start(self, body):
-        source_text = str(body["source"])
-        output_text = str(body["output"])
+        source_text = body.get("source")
+        output_text = body.get("output")
+        resolution = body.get("resolution")
+        quality = body.get("quality")
+        valid_switches = all(isinstance(body.get(key), bool) for key in ("recursive", "dryRun", "convert"))
+        if (
+            not isinstance(source_text, str) or not isinstance(output_text, str) or not valid_switches
+            or not isinstance(resolution, (int, float)) or isinstance(resolution, bool)
+            or resolution not in (0, 1920, 3840)
+            or not isinstance(quality, (int, float)) or quality not in (75, 80, 85, 90, 95)
+        ):
+            self.send([{"type": "error", "text": "無法讀取執行設定。請確認設定後重試。"}])
+            return
+
         try:
             if not source_text.strip():
                 raise ValueError("請先選擇來源資料夾。")
@@ -251,14 +322,20 @@ class AppController(NSObject):
             return
 
         options = {
-            "recursive": bool(body["recursive"]), "dry_run": bool(body["dryRun"]),
-            "convert_image": bool(body["convert"]), "output_dir": output,
+            "recursive": body["recursive"], "dry_run": body["dryRun"],
+            "convert_image": body["convert"], "output_dir": output,
             "max_long_edge": int(body["resolution"]) or None, "jpeg_quality": int(body["quality"]),
         }
         self.cancelled.clear()
         self.running = True
+        try:
+            threading.Thread(target=self.run_job, args=(source, options), daemon=True).start()
+        except RuntimeError:
+            self.running = False
+            logger.exception("無法啟動背景工作")
+            self.send([{"type": "error", "text": "無法啟動背景工作。請稍後再試。"}])
+            return
         self.send([{"type": "started", "source": str(source), "output": str(output) if output else ""}])
-        threading.Thread(target=self.run_job, args=(source, options), daemon=True).start()
 
     @objc.python_method
     def run_job(self, source, options):
@@ -279,16 +356,10 @@ class AppController(NSObject):
             self.events.put({"type": "failed", "text": str(error)})
 
     def flushEvents_(self, timer):
-        batch = []
-        for _ in range(300):
-            try:
-                event = self.events.get_nowait()
-            except queue.Empty:
-                break
-            if event["type"] in ("finished", "failed"):
-                self.running = False
-            batch.append(event)
+        batch = self.events.drain()
         if batch:
+            if batch[-1]["type"] in ("finished", "failed"):
+                self.running = False
             self.send(batch)
 
     @objc.python_method

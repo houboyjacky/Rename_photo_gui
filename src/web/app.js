@@ -13,8 +13,11 @@ const phase = byId("phase");
 const progress = byId("progress");
 const result = byId("result");
 const log = byId("log");
+const logLimit = byId("log-limit");
 const error = byId("error");
 const overlay = byId("drop-overlay");
+const maxLogCharacters = 500000;
+let logCharacters = 0;
 let available = false;
 let jobState = "idle";
 
@@ -36,6 +39,8 @@ function showError(text, field) {
     const input = byId(field);
     input.setAttribute("aria-invalid", "true");
     input.focus();
+  } else {
+    error.focus();
   }
 }
 
@@ -62,8 +67,19 @@ function targetField({ x, y }) {
 
 function appendLog(lines) {
   if (!lines.length) return;
+  if (!logCharacters) log.textContent = "";
   const follow = log.scrollHeight - log.clientHeight - log.scrollTop < 12;
-  log.append(document.createTextNode(lines.join("\n") + "\n"));
+  const message = lines.join("\n") + "\n";
+  const recent = message.slice(-maxLogCharacters);
+  log.append(document.createTextNode(recent));
+  logCharacters += recent.length;
+  if (recent.length < message.length) logLimit.hidden = false;
+  while (logCharacters > maxLogCharacters) {
+    const oldest = log.firstChild;
+    logCharacters -= oldest.length;
+    oldest.remove();
+    logLimit.hidden = false;
+  }
   if (follow) log.scrollTop = log.scrollHeight;
 }
 
@@ -121,6 +137,8 @@ window.receiveNative = events => {
         overlay.hidden = true;
         result.hidden = true;
         log.textContent = "";
+        logCharacters = 0;
+        logLimit.hidden = true;
         refreshControls();
         run.focus();
         break;
@@ -146,13 +164,13 @@ window.receiveNative = events => {
         phase.textContent = "失敗";
         status.textContent = "處理失敗";
         if (!progress.hasAttribute("value")) progress.value = 0;
-        showError(event.text);
         refreshControls();
+        showError(event.text);
         break;
       case "error":
         if (jobState === "pending") jobState = "idle";
-        showError(event.text, event.field);
         refreshControls();
+        showError(event.text, event.field);
         break;
     }
   }

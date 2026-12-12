@@ -7,18 +7,6 @@ from PIL import Image
 
 from src.rename_media import MediaRenamer
 
-def clean_path_input(raw_str: str) -> str:
-    """Standalone tester for path input sanitization logic."""
-    if not raw_str:
-        return ""
-    clean = raw_str.strip().strip("'\"").replace("file://", "").strip()
-    if not clean:
-        return ""
-    p = Path(clean)
-    if p.is_file():
-        clean = str(p.parent)
-    return clean
-
 class TestNewFeatures(unittest.TestCase):
     def setUp(self):
         self.test_dir = Path(tempfile.mkdtemp())
@@ -33,26 +21,6 @@ class TestNewFeatures(unittest.TestCase):
         self.assertTrue(MediaRenamer.is_already_renamed("iPhone13_20260802_100000_1000.JPG"))
         self.assertFalse(MediaRenamer.is_already_renamed("IMG_1234.JPG"))
         self.assertFalse(MediaRenamer.is_already_renamed("DSC0001.NEF"))
-
-    def test_path_sanitization_for_file(self):
-        file_path = self.test_dir / "sample.jpg"
-        file_path.touch()
-        
-        # Test input sanitization when dragging a file vs folder
-        raw_input = f"'{file_path}'"
-        cleaned = clean_path_input(raw_input)
-        self.assertEqual(Path(cleaned).resolve(), self.test_dir.resolve())
-
-    def test_path_sanitization_with_spaces(self):
-        spaced_dir = self.test_dir / "M.2 SSD" / "Photo"
-        spaced_dir.mkdir(parents=True)
-        
-        # Test raw path with space
-        raw_input = str(spaced_dir)
-        cleaned = clean_path_input(raw_input)
-        self.assertEqual(Path(cleaned).resolve(), spaced_dir.resolve())
-
-
 
     def test_image_resizing_lanczos(self):
         # Create a test high-res image (6000 x 4000)
