@@ -48,12 +48,13 @@ jobs:
         run: |
           .venv/bin/python -m unittest discover -s tests -v
           node --check src/web/app.js
+          node --test tests/test_web_bridge.cjs
       - name: Archive app
         run: ditto -c -k --sequesterRsrc --keepParent dist/RenameMedia.app "dist/RenameMedia-v$APP_VERSION-macOS-$ARCH.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: RenameMedia-${{ matrix.arch }}
-          path: dist/RenameMedia-v*-macOS-*.zip
+          path: dist/RenameMedia-v${{ env.APP_VERSION }}-macOS-${{ matrix.arch }}.zip
           if-no-files-found: error
 
   release:
@@ -76,6 +77,7 @@ jobs:
         run: |
           arm="release/RenameMedia-$GITHUB_REF_NAME-macOS-arm64.zip"
           intel="release/RenameMedia-$GITHUB_REF_NAME-macOS-x86_64.zip"
-          test -s "$arm" && test -s "$intel"
+          test -s "$arm"
+          test -s "$intel"
           gh release create "$GITHUB_REF_NAME" "$arm" "$intel" \
             --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
