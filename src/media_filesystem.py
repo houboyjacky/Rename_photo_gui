@@ -131,13 +131,12 @@ def _copy_exclusive(source: Path, target: Path) -> None:
         raise
 
 
-def _unlink_after_copy(source: Path, original: os.stat_result) -> None:
+def _check_source_unchanged(source: Path, original: os.stat_result) -> None:
     current = source.lstat()
     if not os.path.samestat(original, current) or (
-        original.st_size, original.st_mtime_ns
-    ) != (current.st_size, current.st_mtime_ns):
-        raise OSError(f"Source changed during copy; kept both files: {source}")
-    source.unlink()
+        original.st_size, original.st_mtime_ns, original.st_ctime_ns
+    ) != (current.st_size, current.st_mtime_ns, current.st_ctime_ns):
+        raise OSError(f"Source changed during copy and was not removed: {source}")
 
 
 def _rename_or_copy(source: Path, target: Path) -> bool:
@@ -168,5 +167,7 @@ def move_without_replacing(source: Path, target: Path) -> None:
         with TemporaryDirectory(prefix=".rename-media-", dir=target.parent) as staging:
             staged = Path(staging) / "media"
             _copy_exclusive(source, staged)
+            _check_source_unchanged(source, original)
             _rename_or_copy(staged, target)
-    _unlink_after_copy(source, original)
+    _check_source_unchanged(source, original)
+    source.unlink()

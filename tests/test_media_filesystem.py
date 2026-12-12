@@ -1,4 +1,5 @@
 import errno
+import os
 import subprocess
 import sys
 import tempfile
@@ -53,6 +54,45 @@ class MediaFilesystemTests(unittest.TestCase):
                 media_filesystem.move_without_replacing(self.source, self.target)
         self.assertEqual(list(self.root.iterdir()), [self.source])
         self.assertEqual(self.source.read_bytes(), b"source photo")
+
+    @unittest.skipIf(sys.platform == "win32", "Requires Unix file change times")
+    def test_cross_volume_move_keeps_edits_that_preserve_size_and_mtime(self):
+        original = self.source.stat()
+        native_rename = media_filesystem._rename_exclusive
+        native_copy = media_filesystem._copy_exclusive
+
+        for edit_before_publish in (True, False):
+            with self.subTest(edit_before_publish=edit_before_publish):
+                self.source.write_bytes(b"source photo")
+                os.utime(self.source, ns=(original.st_atime_ns, original.st_mtime_ns))
+
+                def edit_source():
+                    self.source.write_bytes(b"edited photo")
+                    os.utime(self.source, ns=(original.st_atime_ns, original.st_mtime_ns))
+
+                def rename(source, target):
+                    if source == self.source:
+                        raise OSError(errno.EXDEV, "cross volume")
+                    native_rename(source, target)
+                    if not edit_before_publish:
+                        edit_source()
+
+                def copy(source, target):
+                    native_copy(source, target)
+                    if edit_before_publish:
+                        edit_source()
+
+                with (
+                    patch.object(media_filesystem, "_rename_exclusive", side_effect=rename),
+                    patch.object(media_filesystem, "_copy_exclusive", side_effect=copy),
+                ):
+                    with self.assertRaisesRegex(OSError, "Source changed during copy"):
+                        media_filesystem.move_without_replacing(self.source, self.target)
+                self.assertEqual(self.source.read_bytes(), b"edited photo")
+                if edit_before_publish:
+                    self.assertEqual(list(self.root.iterdir()), [self.source])
+                else:
+                    self.assertEqual(self.target.read_bytes(), b"source photo")
 
     def test_volume_without_exclusive_rename_still_refuses_existing_files(self):
         self.target.write_bytes(b"older photo")
