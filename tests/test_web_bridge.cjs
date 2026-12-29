@@ -30,12 +30,13 @@ function loadBridge() {
     }
     return elements.get(id);
   };
-  const window = { webkit: { messageHandlers: { renamer: { postMessage() {} } } } };
+  const actions = [];
+  const window = { webkit: { messageHandlers: { renamer: { postMessage({action}) { actions.push(action); } } } } };
   vm.runInNewContext(script, {
     window,
     document: { getElementById: get, createTextNode: text => text },
   });
-  return { receive: window.receiveNative, get };
+  return { receive: window.receiveNative, get, actions };
 }
 
 test("field is enabled and focused after a native validation error", () => {
@@ -63,4 +64,24 @@ test("long logs are capped while preserving the most recent entries", () => {
   receive([{ type: "started", source: "source", output: "" }]);
   assert.equal(get("log").textContent, "");
   assert.equal(get("log-limit").hidden, true);
+});
+
+test("repeat submissions cannot start a second job before completion", () => {
+  const { receive, get, actions } = loadBridge();
+  receive([{ type: "ready", available: true }]);
+  const submit = submitter => get("settings").submit({ preventDefault() {}, submitter });
+  const run = get("run");
+  for (let i = 0; i < 100; i++) submit(run);
+  assert.deepEqual(actions, ["ready", "start"]);
+  receive([{ type: "started", source: "album", output: "" }]);
+  submit(null);
+  assert.deepEqual(actions, ["ready", "start"]);
+  submit(run);
+  receive([{ type: "stopping" }]);
+  submit(run);
+  assert.deepEqual(actions, ["ready", "start", "stop"]);
+  receive([{ type: "finished", stopped: true, stats: { success: 1, failed: 0, skipped: 0 } }]);
+  assert.equal(get("inputs").disabled, false);
+  submit(run);
+  assert.deepEqual(actions, ["ready", "start", "stop", "start"]);
 });
