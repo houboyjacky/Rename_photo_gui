@@ -14,6 +14,14 @@ from PIL import Image, ImageDraw
 
 
 def prepare(root, scenario, count):
+    if scenario == "plan":
+        out = root / "resize"
+        out.mkdir()
+        for index in range(count):
+            name = f"Photo_20260101_120000_{index:05}.jpg"
+            (root / name).touch()
+            (out / name).touch()
+        return {"convert_image": True, "dry_run": True}, (0, count, 0, count)
     if scenario in ("scan", "excluded"):
         folder = root
         if scenario == "excluded":
@@ -55,7 +63,7 @@ def cpu():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("scenario", choices=("scan", "excluded", "metadata", "convert", "rotated"))
+    parser.add_argument("scenario", choices=("scan", "excluded", "plan", "metadata", "convert", "rotated"))
     parser.add_argument("count", type=int)
     parser.add_argument("--exiftool", type=Path)
     args = parser.parse_args()
@@ -88,7 +96,7 @@ def main():
                 digest.update(path.read_bytes())
         print(json.dumps(dict(case=args.scenario, count=args.count, seconds=elapsed,
                               cpu_seconds=used, peak_mib=peak / (1048576 if sys.platform == "darwin" else 1024),
-                              stats=result, jpeg_hash=digest.hexdigest() if result["converted"] else None)))
+                              stats=result, jpeg_hash=digest.hexdigest() if not options.get("dry_run") else None)))
 
 
 if __name__ == "__main__":

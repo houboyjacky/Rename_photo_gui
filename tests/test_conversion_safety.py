@@ -198,3 +198,24 @@ class ConversionSafetyTests(unittest.TestCase):
         self.assertEqual(stats["converted"], 0)
         self.assertFalse((self.source / "resize" / selected.name).exists())
         self.assertEqual(unrelated.read_bytes(), original)
+
+    def test_output_scan_failure_precedes_any_per_file_work(self):
+        root = self.source
+        (root / "resize").mkdir()
+        self.photo(root / "Camera_20260101_120000.jpg")
+        self.photo(root / "Camera_20260101_120001.jpg")
+        scan = os.scandir
+
+        def fail_output(path):
+            if path == root / "resize":
+                raise PermissionError("output is unreadable")
+            return scan(path)
+
+        with (
+            patch("os.scandir", side_effect=fail_output),
+            patch.object(self.renamer, "convert_and_resize_image") as convert,
+            self.assertLogs("rename_media", "ERROR"),
+        ):
+            result = self.renamer.run_rename(root, convert_image=True)
+        self.assertEqual(result["failed"], 2)
+        convert.assert_not_called()

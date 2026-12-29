@@ -464,10 +464,15 @@ class MediaRenamer:
         def filename_key(name):
             return unicodedata.normalize("NFC", name).casefold()
 
-        taken = {filename_key(path.name) for path in resize_dir.iterdir()} if resize_dir.is_dir() else set()
+        # Read the directory up front so failures precede any submitted work.
+        taken = set()
+        if resize_dir.is_dir():
+            with os.scandir(resize_dir) as entries:
+                taken = {filename_key(entry.name) for entry in entries}
         originals = {filename_key(f"{path.stem}.jpg") for path in images}
         next_number = {}
-        for source in sorted(images):
+
+        def allocate(source):
             name = f"{source.stem}.jpg"
             key = filename_key(name)
             if key in taken:
@@ -475,11 +480,15 @@ class MediaRenamer:
                 while True:
                     name = f"{source.stem}_{number:03d}.jpg"
                     number += 1
-                    if filename_key(name) not in taken and filename_key(name) not in originals:
+                    candidate = filename_key(name)
+                    if candidate not in taken and candidate not in originals:
                         break
                 next_number[key] = number
-            taken.add(filename_key(name))
-            yield source, resize_dir / name
+                key = candidate
+            taken.add(key)
+            return source, resize_dir / name
+
+        return map(allocate, sorted(images))
 
     def _convert_files(self, images, resize_dir, dry_run, max_long_edge, jpeg_quality, stats, progress_callback):
         total = len(images)
@@ -487,7 +496,7 @@ class MediaRenamer:
             if resize_dir.is_symlink():
                 raise NotADirectoryError(resize_dir)
             prepare_directory(resize_dir, dry_run)
-            targets = list(self._conversion_targets(images, resize_dir))
+            targets = self._conversion_targets(images, resize_dir)
         except OSError as error:
             logger.error(f"無法使用 resize 資料夾: {error}")
             stats["failed"] += total
@@ -506,7 +515,6 @@ class MediaRenamer:
 
         worker_count = min(total, (os.cpu_count() or 4) + 1)
         logger.info(f"開始轉檔 {total} 張，使用 {worker_count} 個工作執行緒，輸出至 {resize_dir} ({settings})")
-        jobs = iter(targets)
         pending = {}
         completed = 0
 
@@ -518,7 +526,7 @@ class MediaRenamer:
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
             while pending or not self.stop_requested:
                 while len(pending) < worker_count and not self.stop_requested:
-                    job = next(jobs, None)
+                    job = next(targets, None)
                     if job is None:
                         break
                     pending[executor.submit(convert, *job)] = job
