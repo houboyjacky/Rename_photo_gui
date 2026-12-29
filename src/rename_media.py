@@ -25,6 +25,7 @@ from typing import List, Dict, Optional, Callable
 
 if __package__:
     from .media_filesystem import (
+        open_regular,
         output_matcher,
         move_without_replacing,
         prepare_directory,
@@ -32,6 +33,7 @@ if __package__:
     )
 else:
     from media_filesystem import (
+        open_regular,
         output_matcher,
         move_without_replacing,
         prepare_directory,
@@ -119,7 +121,7 @@ class MediaRenamer:
             return False
 
         try:
-            with Image.open(src_path) as source:
+            with open_regular(src_path) as reader, Image.open(reader) as source:
                 # ImageOps returns a full copy even when there's no rotation.
                 img = source
                 if source.getexif().get(274, 1) in range(2, 9):

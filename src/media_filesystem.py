@@ -5,6 +5,7 @@ import os
 import shutil
 import stat
 import sys
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -115,15 +116,26 @@ def _copy_contents(reader, writer) -> None:
         shutil.copyfileobj(reader, writer)
 
 
+@contextmanager
+def open_regular(source: Path):
+    """Validate the opened descriptor, even if a scan entry was replaced."""
+    def opener(path, flags):
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        return os.open(path, flags)
+
+    if not hasattr(os, "O_NOFOLLOW") and source.is_symlink():
+        raise OSError(f"Not a regular file: {source}")
+    with open(source, "rb", opener=opener) as reader:
+        if not stat.S_ISREG(os.fstat(reader.fileno()).st_mode):
+            raise OSError(f"Not a regular file: {source}")
+        yield reader
+
+
 def _copy_exclusive(source: Path, target: Path) -> os.stat_result:
     """Copy to a newly created file, leaving an existing target alone."""
     created = None
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    flags |= getattr(os, "O_BINARY", 0)
     try:
-        with os.fdopen(os.open(source, flags), "rb") as reader:
-            if not stat.S_ISREG(os.fstat(reader.fileno()).st_mode):
-                raise OSError(f"Not a regular file: {source}")
+        with open_regular(source) as reader:
             with target.open("xb") as writer:
                 created = os.fstat(writer.fileno())
                 _copy_contents(reader, writer)

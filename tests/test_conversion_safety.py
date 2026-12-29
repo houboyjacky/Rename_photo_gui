@@ -180,3 +180,21 @@ class ConversionSafetyTests(unittest.TestCase):
                 target = self.output / f"{orientation}.jpg"
                 self.assertTrue(self.renamer.convert_and_resize_image(source, target, max_long_edge=40))
                 self.assertEqual(target.read_bytes(), reference.read_bytes())
+
+    def test_conversion_does_not_follow_a_file_swapped_after_scan(self):
+        selected = self.photo(self.source / "Cam_20260101_120000.jpg")
+        unrelated = self.photo(self.directory / "private.jpg", color="red")
+        original = unrelated.read_bytes()
+        convert = self.renamer.convert_and_resize_image
+
+        def swap_then_convert(*args):
+            selected.unlink()
+            selected.symlink_to(unrelated)
+            return convert(*args)
+
+        with patch.object(self.renamer, "convert_and_resize_image", side_effect=swap_then_convert):
+            stats = self.renamer.run_rename(self.source, convert_image=True)
+        self.assertEqual(stats["failed"], 1)
+        self.assertEqual(stats["converted"], 0)
+        self.assertFalse((self.source / "resize" / selected.name).exists())
+        self.assertEqual(unrelated.read_bytes(), original)
