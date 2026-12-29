@@ -65,20 +65,27 @@ def _directory_identity(directory: Path):
     return None
 
 
+def output_matcher(root: Path, *directories):
+    """Match a directory by spelling or volume identity before opening it."""
+    paths = {path for path in directories if path is not None and path != root}
+    ids = {_directory_identity(path) for path in paths}
+    ids.difference_update((None, _directory_identity(root)))
+
+    def matches(directory):
+        return directory in paths or (bool(ids) and _directory_identity(directory) in ids)
+
+    return matches
+
+
 def exclude_output_files(files, root: Path, *directories):
-    """Exclude actual output subtrees even if their spelling differs."""
-    identity = lru_cache(maxsize=None)(_directory_identity)
-    output_paths = {directory for directory in directories if directory is not None and directory != root}
-    output_ids = {identity(directory) for directory in output_paths}
-    output_ids.difference_update((None, identity(root)))
-    if not output_ids and not any(root in path.parents for path in output_paths):
-        return files
+    """Filter an existing file list with the same rules as the recursive scanner."""
+    matches = lru_cache(maxsize=None)(output_matcher(root, *directories))
 
     def inside_output(path):
         for parent in path.parents:
             if parent == root:
                 break
-            if parent in output_paths or (output_ids and identity(parent) in output_ids):
+            if matches(parent):
                 return True
         return False
 

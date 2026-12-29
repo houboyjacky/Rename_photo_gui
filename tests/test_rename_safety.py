@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -152,3 +153,14 @@ class RenameSafetyTests(unittest.TestCase):
         result = self.renamer.run_rename(subdirectory, recursive=True, output_dir=self.root)
         self.assertEqual(result["success"], 1)
         self.assertEqual((self.root / "Camera_20261127_090504.jpg").read_bytes(), b"source")
+
+    def test_recursive_scan_prunes_only_selected_outputs_before_opening(self):
+        self.output.mkdir()
+        nested = self.root / "input" / "output"
+        nested.mkdir(parents=True)
+        (nested / "another.jpg").touch()
+        (self.output / "untouched.jpg").touch()
+        with patch("os.scandir", wraps=os.scandir) as scan:
+            stats = self.renamer.run_rename(self.root, recursive=True, output_dir=self.output, dry_run=True)
+        self.assertEqual(stats["success"], 2)
+        self.assertCountEqual([call.args[0] for call in scan.call_args_list], [self.root, nested.parent, nested])

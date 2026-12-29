@@ -25,14 +25,14 @@ from typing import List, Dict, Optional, Callable
 
 if __package__:
     from .media_filesystem import (
-        exclude_output_files,
+        output_matcher,
         move_without_replacing,
         prepare_directory,
         volume_ignores_case,
     )
 else:
     from media_filesystem import (
-        exclude_output_files,
+        output_matcher,
         move_without_replacing,
         prepare_directory,
         volume_ignores_case,
@@ -94,7 +94,7 @@ class MediaRenamer:
     @staticmethod
     def is_already_renamed(filename_or_path) -> bool:
         """Check if file stem already conforms to MODEL_YYYYMMDD_HHMMSS(_XXX) rule."""
-        stem = Path(filename_or_path).stem
+        stem = filename_or_path.stem if isinstance(filename_or_path, Path) else Path(filename_or_path).stem
         return bool(re.fullmatch(r'[A-Za-z0-9_-]+_\d{8}_\d{6}(?:_\d{3,})?', stem))
 
     def convert_and_resize_image(self, 
@@ -175,9 +175,11 @@ class MediaRenamer:
 
     def get_files(self, root_path: Path, recursive: bool, extensions: Optional[List[str]] = None) -> List[Path]:
         """Scan directories for regular media files without following entry symlinks."""
-        files = []
+        return list(self._iter_files(Path(root_path), recursive, extensions))
+
+    def _iter_files(self, root_path, recursive, extensions, *outputs):
+        excluded = output_matcher(root_path, *outputs) if recursive and outputs else None
         valid_exts = {f".{ext.upper().lstrip('.')}" for ext in (extensions or SUPPORTED_EXTENSIONS)}
-        root_path = Path(root_path)
         directories = [root_path]
         while directories and not self.stop_requested:
             directory = directories.pop()
@@ -185,18 +187,19 @@ class MediaRenamer:
                 with os.scandir(directory) as entries:
                     for item in entries:
                         if self.stop_requested:
-                            return files
+                            return
                         if item.name.startswith('.'):
                             continue
                         if recursive and item.is_dir(follow_symlinks=False):
-                            directories.append(Path(item.path))
-                        elif Path(item.name).suffix.upper() in valid_exts and item.is_file(follow_symlinks=False):
-                            files.append(Path(item.path))
+                            child = directory / item.name
+                            if excluded is None or not excluded(child):
+                                directories.append(child)
+                        elif os.path.splitext(item.name)[1].upper() in valid_exts and item.is_file(follow_symlinks=False):
+                            yield directory / item.name
             except OSError as error:
                 if directory == root_path:
                     raise
                 logger.warning(f"Cannot scan {directory}: {error}")
-        return files
 
     def _run_exiftool(self, cmd):
         startupinfo = None
@@ -341,20 +344,19 @@ class MediaRenamer:
         # 1. Scan
         if progress_callback:
             progress_callback(0, 0, "Scanning files...")
-        files = self.get_files(root_path, recursive, extensions)
-        if recursive:
-            files = exclude_output_files(files, root_path, output_dir, resize_dir)
-        if self.stop_requested or not files:
-            return stats
-
         processed_files = []
         pending_renames = []
-        for path in files:
+        skipped = 0
+        for path in self._iter_files(root_path, recursive, extensions, output_dir, resize_dir):
             if self.is_already_renamed(path):
-                processed_files.append(path)
+                skipped += 1
+                if convert_image:
+                    processed_files.append(path)
             else:
                 pending_renames.append(path)
-        stats["skipped"] = len(processed_files)
+        if self.stop_requested or not (skipped or pending_renames):
+            return stats
+        stats["skipped"] = skipped
         local_conversion = convert_image and (output_dir is None or output_dir == root_path)
 
         total = len(pending_renames)
@@ -448,7 +450,8 @@ class MediaRenamer:
                             processed_files.append(original_path)
                         continue
                     stats["success"] += 1
-                    processed_files.append(target_path)
+                    if convert_image:
+                        processed_files.append(target_path)
         else:
             logger.info("[資訊] 所有檔案已符合命名規則，跳過 Rename 步驟。")
 
