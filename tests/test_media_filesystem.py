@@ -78,9 +78,10 @@ class MediaFilesystemTests(unittest.TestCase):
                         edit_source()
 
                 def copy(source, target):
-                    native_copy(source, target)
+                    copied = native_copy(source, target)
                     if edit_before_publish:
                         edit_source()
+                    return copied
 
                 with (
                     patch.object(media_filesystem, "_rename_exclusive", side_effect=rename),
@@ -128,3 +129,37 @@ class MediaFilesystemTests(unittest.TestCase):
             media_filesystem.move_without_replacing(self.source, self.target)
         saved = subprocess.check_output([xattr, "-p", key, str(self.target)], text=True)
         self.assertEqual(saved.strip(), "test metadata")
+
+    def test_lost_or_replaced_copy_never_causes_source_removal(self):
+        native = media_filesystem._rename_exclusive
+
+        failures = ["removed", "replaced", "truncated"]
+        if sys.platform == "darwin":
+            failures.append("edited")
+        for failure in failures:
+            with self.subTest(failure=failure):
+                self.source.write_bytes(b"source photo")
+                target = self.root / failure
+
+                def publish(source, destination):
+                    if source == self.source:
+                        raise OSError(errno.EXDEV, "cross volume")
+                    native(source, destination)
+                    if failure == "removed":
+                        destination.unlink()
+                    elif failure == "replaced":
+                        other = self.root / "other"
+                        other.write_bytes(b"replacement!")
+                        other.replace(destination)
+                    elif failure == "edited":
+                        destination.write_bytes(b"edited photo")
+                        os.utime(destination, (1000000000, 1000000000))
+                    else:
+                        destination.write_bytes(b"")
+
+                with patch.object(media_filesystem, "_rename_exclusive", side_effect=publish):
+                    with self.assertRaises(OSError):
+                        media_filesystem.move_without_replacing(self.source, target)
+                self.assertEqual(self.source.read_bytes(), b"source photo")
+                if failure == "replaced":
+                    self.assertEqual(target.read_bytes(), b"replacement!")

@@ -8,6 +8,7 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Optional
 
 if sys.platform == "darwin":
     import ctypes
@@ -107,7 +108,7 @@ def _copy_contents(reader, writer) -> None:
         shutil.copyfileobj(reader, writer)
 
 
-def _copy_exclusive(source: Path, target: Path) -> None:
+def _copy_exclusive(source: Path, target: Path) -> os.stat_result:
     """Copy to a newly created file, leaving an existing target alone."""
     created = None
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -119,8 +120,10 @@ def _copy_exclusive(source: Path, target: Path) -> None:
             with target.open("xb") as writer:
                 created = os.fstat(writer.fileno())
                 _copy_contents(reader, writer)
+                copied = os.fstat(writer.fileno()) if sys.platform == "darwin" else created
         if sys.platform != "darwin":
             shutil.copystat(source, target)
+        return copied
     except BaseException:
         if created is not None:
             try:
@@ -139,16 +142,15 @@ def _check_source_unchanged(source: Path, original: os.stat_result) -> None:
         raise OSError(f"Source changed during copy and was not removed: {source}")
 
 
-def _rename_or_copy(source: Path, target: Path) -> bool:
-    """Publish on the same volume and return whether a rename was possible."""
+def _rename_or_copy(source: Path, target: Path) -> Optional[os.stat_result]:
+    """Return the new file identity only when publishing required a copy."""
     try:
         _rename_exclusive(source, target)
     except OSError as error:
         if error.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS}:
             raise
-        _copy_exclusive(source, target)
-        return False
-    return True
+        return _copy_exclusive(source, target)
+    return None
 
 
 def move_without_replacing(source: Path, target: Path) -> None:
@@ -158,7 +160,8 @@ def move_without_replacing(source: Path, target: Path) -> None:
         raise OSError(f"Not a regular file: {source}")
 
     try:
-        if _rename_or_copy(source, target):
+        copied = _rename_or_copy(source, target)
+        if copied is None:
             return
     except OSError as error:
         if error.errno != errno.EXDEV:
@@ -166,8 +169,16 @@ def move_without_replacing(source: Path, target: Path) -> None:
         # Finish copying on the target volume before publishing the filename.
         with TemporaryDirectory(prefix=".rename-media-", dir=target.parent) as staging:
             staged = Path(staging) / "media"
-            _copy_exclusive(source, staged)
+            staged_info = _copy_exclusive(source, staged)
             _check_source_unchanged(source, original)
-            _rename_or_copy(staged, target)
+            copied = _rename_or_copy(staged, target) or staged_info
+    published = target.lstat()
+    # Darwin fcopyfile preserves mtime. Elsewhere copystat updates it after close.
+    if (
+        not os.path.samestat(copied, published)
+        or published.st_size != original.st_size
+        or (sys.platform == "darwin" and published.st_mtime_ns != copied.st_mtime_ns)
+    ):
+        raise OSError(f"Published copy changed, keeping source: {source}")
     _check_source_unchanged(source, original)
     source.unlink()
