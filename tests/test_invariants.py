@@ -2,8 +2,8 @@
 
 import itertools
 import tempfile
-import unittest
 import unicodedata
+import unittest
 from fractions import Fraction
 from pathlib import Path
 from unittest.mock import patch
@@ -38,7 +38,7 @@ class NamingProperties(unittest.TestCase):
                     suffix = "" if len(peers) == 1 else f"_{peers.index(i) + 1:03d}"
                     expected[f"Camera_20260101_120000{suffix}.{extensions[i]}"] = name.encode()
 
-                def metadata(files, **kwargs):
+                def metadata(files, records=records, **kwargs):
                     return {str(path): records[str(path)] for path in files}
 
                 worker = MediaRenamer()

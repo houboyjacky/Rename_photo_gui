@@ -210,8 +210,8 @@ class CLITests(unittest.TestCase):
     def test_core_import_defers_terminal_and_image_dependencies(self):
         result = subprocess.run(
             [sys.executable, "-c",
-             "import sys; from src.rename_media import MediaRenamer; "
-             "print([m for m in ('rich.progress', 'PIL.Image', 'src.media_cli') if m in sys.modules])"],
+             ("import sys; from src.rename_media import MediaRenamer; "
+             "print([m for m in ('rich.progress', 'PIL.Image', 'src.media_cli') if m in sys.modules])")],
             cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, check=True, timeout=15,
         )
         self.assertEqual(result.stdout.strip(), "[]")

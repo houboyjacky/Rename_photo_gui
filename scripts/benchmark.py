@@ -94,9 +94,13 @@ def main():
             for path in outputs:
                 digest.update(path.name.encode())
                 digest.update(path.read_bytes())
-        print(json.dumps(dict(case=args.scenario, count=args.count, seconds=elapsed,
-                              cpu_seconds=used, peak_mib=peak / (1048576 if sys.platform == "darwin" else 1024),
-                              stats=result, jpeg_hash=digest.hexdigest() if not options.get("dry_run") else None)))
+        print(json.dumps({
+            "case": args.scenario, "count": args.count,
+            "seconds": elapsed, "cpu_seconds": used,
+            "peak_mib": peak / (1048576 if sys.platform == "darwin" else 1024),
+            "stats": result,
+            "jpeg_hash": digest.hexdigest() if not options.get("dry_run") else None,
+        }))
 
 
 if __name__ == "__main__":

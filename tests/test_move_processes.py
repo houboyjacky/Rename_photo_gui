@@ -79,7 +79,7 @@ class ProcessTests(unittest.TestCase):
                 target = Path(tmp) / "destination.jpg"
                 source.write_bytes(b"complete photo")
                 result = subprocess.run(
-                    [sys.executable, "-c", INTERRUPT, source, target, phase], cwd=ROOT, timeout=15,
+                    [sys.executable, "-c", INTERRUPT, source, target, phase], cwd=ROOT, timeout=15, check=False,
                 )
                 self.assertEqual(result.returncode, code)
                 self.assertEqual(source.read_bytes(), b"complete photo")
