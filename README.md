@@ -27,12 +27,15 @@
 /Rename_photo_gui
 ├── src/                  # 原始碼目錄
 │   ├── __init__.py
-│   ├── media_filesystem.py   # 避免覆寫的更名及搬移
+│   ├── media_filesystem.py   # 排除輸出目錄、安全開檔與搬移
+│   ├── media_cli.py          # 命令列參數與終端進度顯示
 │   ├── rename_media.py       # 核心邏輯 (Core Logic)
 │   ├── rename_media_gui.py   # AppKit 視窗、Finder 拖放與 WKWebView 橋接
 │   └── web/                  # 隨 App 封裝的 HTML、CSS、JavaScript
 ├── assets/               # 資源檔 (App Icon)
 ├── scripts/              # 工具腳本
+│   ├── benchmark.py          # 使用合成資料量測核心耗時、CPU 與峰值記憶體
+│   ├── release.sh            # 本機版本與 ZIP 驗證
 │   └── build_macos.sh        # 一鍵打包腳本
 ├── deps/                 # 第三方依賴 (ExifTool 下載區)
 ├── dist/                 # 打包產出的應用程式 (RenameMedia.app)
@@ -111,6 +114,10 @@ node --test tests/test_web_bridge.cjs
 ```
 
 ---
+
+### 效能量測及驗證邊界
+
+[量測結果與重現步驟](docs/optimization.md)列出測試環境、原始數據、命名規則、並行搬移風險和回滾方式。
 
 ## 📝 關於 ExifTool
 本工具內建封裝了 [ExifTool](https://exiftool.org/) (由 Phil Harvey 開發)，無需使用者額外安裝。
