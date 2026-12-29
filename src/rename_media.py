@@ -83,7 +83,15 @@ DATE_TAGS = [
     'FileModifyDate'
 ]
 
-# --- Core Logic Class ---
+
+MODEL_TAGS = ("Model", "CameraModelName", "Make")
+
+
+class _RenameBatch(list):
+    """Internal file list requesting only naming fields, including error status."""
+
+    options = tuple(f"-{tag}" for tag in (*DATE_TAGS, *MODEL_TAGS, "Error"))
+
 
 class MediaRenamer:
     """Core logic for scanning, metadata extraction, renaming, and image conversion."""
@@ -229,6 +237,7 @@ class MediaRenamer:
     def get_metadata_batch(self, files: List[Path], batch_size: int = METADATA_BATCH_SIZE,
                            progress_callback: Optional[Callable] = None) -> Dict[str, Dict]:
         """Batch retrieve metadata using ExifTool."""
+        options = files.options if isinstance(files, _RenameBatch) else ()
         metadata_map = {}
         total = len(files)
         base_cmd = self.get_exiftool_cmd()
@@ -243,7 +252,7 @@ class MediaRenamer:
             # Path.absolute keeps parent traversal through links for the OS to resolve.
             batch_paths = [str(Path(path).absolute()) for path in batch]
             requested = {os.path.normcase(path): path for path in batch_paths}
-            cmd = [*base_cmd, "-j", "-n", "--", *batch_paths]
+            cmd = [*base_cmd, "-j", "-n", *options, "--", *batch_paths]
 
             try:
                 result = self._run_exiftool(cmd)
@@ -298,7 +307,7 @@ class MediaRenamer:
 
     def get_model_name(self, meta: Dict) -> str:
         """Extract and sanitize device model name."""
-        for tag in ("Model", "CameraModelName", "Make"):
+        for tag in MODEL_TAGS:
             value = str(meta.get(tag) or "").strip()
             if value:
                 model = re.sub(r"[^A-Za-z0-9-]+", "_", value).strip("_")
@@ -361,14 +370,14 @@ class MediaRenamer:
 
         total = len(pending_renames)
         if total:
-            # Extract and discard full EXIF records one batch at a time.
+            # Read only naming fields one batch at a time.
             if progress_callback:
                 progress_callback(0, total, f"Extracting Metadata for {total} files...")
             groups = defaultdict(list)
             for start in range(0, total, METADATA_BATCH_SIZE):
                 if self.stop_requested:
                     break
-                batch = pending_renames[start : start + METADATA_BATCH_SIZE]
+                batch = _RenameBatch(pending_renames[start : start + METADATA_BATCH_SIZE])
                 metadata = self.get_metadata_batch(batch)
                 if self.stop_requested:
                     break

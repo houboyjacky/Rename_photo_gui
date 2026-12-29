@@ -39,6 +39,29 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual(metadata, {str(photo.resolve()): reply[0]})
         self.assertIn("one record failed", log.output[0])
 
+    def test_rename_only_requests_consumed_tags_and_keeps_error_records(self):
+        photo = self.root / "camera.jpg"
+        photo.touch()
+        failed = {"SourceFile": str(photo), "Error": "Invalid", "FileModifyDate": "2026:01:01 12:00:00"}
+        with (
+            patch.object(self.renamer, "get_exiftool_cmd", return_value=["exiftool"]),
+            patch.object(self.renamer, "_run_exiftool", return_value=subprocess.CompletedProcess(
+                [], 1, json.dumps([failed]), "Bad image"
+            )) as run,
+            self.assertLogs("rename_media", "WARNING"),
+        ):
+            stats = self.renamer.run_rename(self.root)
+            self.assertEqual(stats["failed"], 1)
+            self.assertTrue(photo.exists())
+            options = run.call_args.args[0]
+            self.assertEqual(options[-2:], ["--", str(photo)])
+            expected = {"-Error", "-Model", "-Make", "-CameraModelName", "-DateTimeOriginal",
+                        "-SubSecTimeOriginal", "-FileModifyDate", "-TrackCreateDate", "-CreateDate",
+                        "-MediaCreateDate"}
+            self.assertEqual(set(options[3:-2]), expected)
+            self.renamer.get_metadata_batch([photo])
+            self.assertEqual(run.call_args.args[0], ["exiftool", "-j", "-n", "--", str(photo)])
+
     def test_malformed_metadata_is_reported(self):
         with (
             patch.object(self.renamer, "get_exiftool_cmd", return_value=["exiftool"]),
