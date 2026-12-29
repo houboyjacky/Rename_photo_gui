@@ -165,3 +165,29 @@ class MediaFilesystemTests(unittest.TestCase):
                 self.assertEqual(self.source.read_bytes(), b"source photo")
                 if failure == "replaced":
                     self.assertEqual(target.read_bytes(), b"replacement!")
+
+    def test_existing_file_list_uses_the_same_output_boundaries_as_a_scan(self):
+        output = self.root / "out"
+        output.mkdir()
+        nested = output / "album" / "export.jpg"
+        unrelated = self.root / "nested" / "out" / "keep.jpg"
+        files = [self.source, nested, unrelated]
+        filtered = media_filesystem.exclude_output_files(files, self.root, self.root, output)
+        self.assertEqual(filtered, [self.source, unrelated])
+        self.assertEqual(media_filesystem.exclude_output_files(files, self.root), files)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "POSIX pipe")
+    def test_changed_file_type_is_rejected_without_waiting_for_pipe_writer(self):
+        os.mkfifo(self.target)
+        command = """
+import sys
+from pathlib import Path
+from src.media_filesystem import open_regular
+try:
+    with open_regular(Path(sys.argv[1])):
+        sys.exit(1)
+except OSError:
+    sys.exit(0)
+"""
+        subprocess.run([sys.executable, "-c", command, self.target], check=True, timeout=10,
+                       cwd=Path(__file__).resolve().parents[1])

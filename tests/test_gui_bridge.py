@@ -86,3 +86,32 @@ class GUIBridgeTests(unittest.TestCase):
         self.assertEqual(logs, [str(index) for index in range(650, 1000)])
         self.assertEqual(rest[-1], {"type": "finished"})
         self.assertEqual(events.drain(), [])
+
+    def test_only_local_main_frame_can_start_and_running_job_cannot_restart(self):
+        from unittest.mock import Mock
+
+        from Foundation import NSURL
+
+        controller = AppController.alloc().init()
+        controller.page = NSURL.fileURLWithPath_(str(self.root / "index.html"))
+        controller.start = Mock()
+        controller.send = Mock()
+        controller.has_exiftool = True
+        controller.running = False
+        controller.panel = None
+        message = Mock()
+        message.body.return_value = {"action": "start"}
+        frame = message.frameInfo.return_value
+        frame.isMainFrame.return_value = False
+        frame.request.return_value.URL.return_value = controller.page
+        controller.userContentController_didReceiveScriptMessage_(None, message)
+        frame.isMainFrame.return_value = True
+        frame.request.return_value.URL.return_value = NSURL.fileURLWithPath_(str(self.root / "other.html"))
+        controller.userContentController_didReceiveScriptMessage_(None, message)
+        controller.start.assert_not_called()
+        frame.request.return_value.URL.return_value = controller.page
+        controller.userContentController_didReceiveScriptMessage_(None, message)
+        controller.running = True
+        controller.userContentController_didReceiveScriptMessage_(None, message)
+        controller.start.assert_called_once_with({"action": "start"})
+        self.assertEqual(controller.send.call_args.args[0][0]["type"], "error")

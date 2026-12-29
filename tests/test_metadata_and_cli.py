@@ -215,3 +215,23 @@ class CLITests(unittest.TestCase):
             cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, check=True, timeout=15,
         )
         self.assertEqual(result.stdout.strip(), "[]")
+
+    @unittest.skipUnless(rename_media.HAVE_RICH, "Rich terminal output")
+    def test_rich_cli_reports_real_stats_and_treats_brackets_as_filename_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            photo = root / "[sample].jpg"
+            photo.touch()
+            stdout = io.StringIO()
+            records = {str(photo): {"Model": "Camera", "CreateDate": "2026:01:01 12:00:00"}}
+            with (
+                contextlib.redirect_stdout(stdout),
+                patch.object(sys, "argv", ["rename_media", str(root), "--dry-run"]),
+                patch.object(MediaRenamer, "check_exiftool", return_value=True),
+                patch.object(MediaRenamer, "get_metadata_batch", return_value=records),
+                patch.dict(os.environ, {"COLUMNS": "120"}),
+            ):
+                rename_media.main()
+            self.assertIn("Execution Summary", stdout.getvalue())
+            self.assertIn("[sample].jpg", stdout.getvalue())
+            self.assertEqual(list(root.iterdir()), [photo])
