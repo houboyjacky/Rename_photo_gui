@@ -121,8 +121,11 @@ class MediaRenamer:
         try:
             with Image.open(src_path) as source:
                 # ImageOps returns a full copy even when there's no rotation.
-                needs_rotation = source.getexif().get(274, 1) in range(2, 9)
-                img = ImageOps.exif_transpose(source) if needs_rotation else source
+                img = source
+                if source.getexif().get(274, 1) in range(2, 9):
+                    img = ImageOps.exif_transpose(source)
+                    # The transposed image owns its pixels. Release the input before resizing.
+                    source.close()
 
                 # Preserve EXIF metadata if present
                 exif_data = img.info.get('exif')

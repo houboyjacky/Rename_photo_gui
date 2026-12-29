@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from src.rename_media import MediaRenamer
 
@@ -160,3 +160,23 @@ class ConversionSafetyTests(unittest.TestCase):
             result = self.renamer.run_rename(self.source, convert_image=True)
         self.assertEqual(result["converted"], 1)
         self.assertTrue((self.source / "resize" / source.name).is_file())
+
+    def test_all_exif_orientations_preserve_reference_pixels_and_metadata(self):
+        source = self.source / "photo.jpg"
+        reference = self.directory / "reference.jpg"
+        for orientation in range(1, 9):
+            with self.subTest(orientation=orientation):
+                with Image.new("RGB", (80, 60), "red") as photo:
+                    photo.paste("blue", (0, 0, 50, 30))
+                    exif = Image.Exif()
+                    exif[274] = orientation
+                    exif[272] = "Sample camera"
+                    photo.save(source, exif=exif)
+                with Image.open(source) as photo:
+                    oriented = ImageOps.exif_transpose(photo)
+                    size = tuple(side // 2 for side in oriented.size)
+                    resized = oriented.resize(size, Image.Resampling.LANCZOS)
+                    resized.save(reference, quality=90, optimize=True, exif=oriented.info["exif"])
+                target = self.output / f"{orientation}.jpg"
+                self.assertTrue(self.renamer.convert_and_resize_image(source, target, max_long_edge=40))
+                self.assertEqual(target.read_bytes(), reference.read_bytes())

@@ -24,7 +24,7 @@ def prepare(root, scenario, count):
             (folder / f"Photo_20260101_120000_{index:05}.jpg").touch()
         return {"recursive": True, "dry_run": True}, (0, 1 if folder != root else count, 0, 0)
 
-    convert = scenario == "convert"
+    convert = scenario in ("convert", "rotated")
     size = (6000, 4000) if convert else (160, 100)
     sample = root / ".sample.jpg"
     with Image.new("RGB", size, (80, 115, 160)) as image:
@@ -32,8 +32,11 @@ def prepare(root, scenario, count):
         for x in range(0, size[0], 20):
             draw.line((x, 0, x, size[1] - 1), fill=(x % 255, 55, 88))
         exif = Image.Exif()
-        exif[272] = "Test camera"
-        exif[36867] = "2026:01:01 12:00:00"
+        if scenario == "rotated":
+            exif[274] = 6
+        else:
+            exif[272] = "Test camera"
+            exif[36867] = "2026:01:01 12:00:00"
         image.save(sample, quality=93, exif=exif)
     data = sample.read_bytes()
     sample.unlink()
@@ -52,7 +55,7 @@ def cpu():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("scenario", choices=("scan", "excluded", "metadata", "convert"))
+    parser.add_argument("scenario", choices=("scan", "excluded", "metadata", "convert", "rotated"))
     parser.add_argument("count", type=int)
     parser.add_argument("--exiftool", type=Path)
     args = parser.parse_args()
@@ -76,7 +79,7 @@ def main():
         if tuple(result[k] for k in ("success", "skipped", "failed", "converted")) != expected:
             raise RuntimeError(result)
         digest = hashlib.sha256()
-        if args.scenario == "convert":
+        if args.scenario in ("convert", "rotated"):
             outputs = sorted((root / "resize").iterdir())
             if len(outputs) != args.count:
                 raise RuntimeError("missing JPEGs")
