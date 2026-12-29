@@ -5,7 +5,6 @@ Author: Antigravity (Google Deepmind)
 Target Python Version: 3.8+ (Compatible with 3.14)
 """
 
-import argparse
 import json
 import logging
 import os
@@ -19,6 +18,7 @@ from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 from functools import lru_cache
+from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import List, Dict, Optional, Callable
@@ -41,26 +41,9 @@ else:
     )
 
 
-# Rich Imports (CLI Only)
-try:
-    from rich.logging import RichHandler
-    from rich.console import Console
-    from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
-    from rich.table import Table
-    from rich.theme import Theme
-    HAVE_RICH = True
-except ImportError:
-    HAVE_RICH = False
-
-# Logger Configuration (Library level)
+HAVE_RICH = find_spec("rich") is not None
+HAVE_PIL = find_spec("PIL") is not None
 logger = logging.getLogger("rename_media")
-
-# PIL Imports
-try:
-    from PIL import Image, ImageOps
-    HAVE_PIL = True
-except ImportError:
-    HAVE_PIL = False
 
 
 SUPPORTED_EXTENSIONS = {
@@ -121,6 +104,8 @@ class MediaRenamer:
             return False
 
         try:
+            from PIL import Image, ImageOps
+
             with open_regular(src_path) as reader, Image.open(reader) as source:
                 # ImageOps returns a full copy even when there's no rotation.
                 img = source
@@ -557,88 +542,13 @@ class MediaRenamer:
                         progress_callback(completed, total, f"轉檔中 [{completed}/{total}]: {source.name}")
 
 
-# --- CLI Entry Point ---
-
 def main():
-    parser = argparse.ArgumentParser(description="Batch Media Renaming Tool")
-    parser.add_argument('root_path', type=str, help="Root directory to scan")
-    parser.add_argument('--recursive', action='store_true', default=True, help="Scan recursively")
-    parser.add_argument('--no-recursive', action='store_false', dest='recursive')
-    parser.add_argument('--dry-run', action='store_true', help="Preview changes")
-    parser.add_argument('--verbose', '-v', action='store_true')
-    parser.add_argument('--timezone-offset', type=str, help="Reserved for compatibility. Capture time is used as recorded.")
-    parser.add_argument('--ext', nargs='+', help="Limit extensions")
-    
-    args = parser.parse_args()
-    
-    # CLI Logging Setup
-    if HAVE_RICH:
-        custom_theme = Theme({
-            "info": "cyan", 
-            "warning": "yellow", 
-            "error": "bold red", 
-            "success": "bold green"
-        })
-        console = Console(theme=custom_theme)
-        logging.basicConfig(
-            level=logging.DEBUG if args.verbose else logging.INFO,
-            format="%(message)s",
-            datefmt="[%X]",
-            handlers=[RichHandler(console=console, rich_tracebacks=True, show_path=False)]
-        )
+    if __package__:
+        from .media_cli import run_cli
     else:
-        logging.basicConfig(level=logging.INFO)
+        from media_cli import run_cli
+    run_cli(MediaRenamer(), HAVE_RICH)
 
-    renamer = MediaRenamer()
-    
-    if not renamer.check_exiftool():
-        logging.error("ExifTool not found! Please install it.")
-        sys.exit(1)
-
-    root = Path(args.root_path).resolve()
-    if not root.is_dir():
-        logging.error(f"Not a readable directory path: {root}")
-        sys.exit(1)
-
-    options = {
-        "recursive": args.recursive,
-        "dry_run": args.dry_run,
-        "timezone_offset": args.timezone_offset,
-        "extensions": args.ext,
-    }
-    if HAVE_RICH:
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("{task.description}", style="progress.description", markup=False),
-            BarColumn(),
-            TaskProgressColumn(),
-            console=console
-        ) as progress:
-            task_id = progress.add_task("Initializing...", total=None)
-            
-            def cli_callback(current, total, message):
-                progress.update(task_id, description=message, completed=current, total=total if total > 0 else None)
-            
-            stats = renamer.run_rename(root, progress_callback=cli_callback, **options)
-            
-        # Summary
-        table = Table(title="Execution Summary", show_header=True, header_style="bold magenta")
-        table.add_column("Status", style="dim")
-        table.add_column("Count", justify="right")
-        table.add_row("[green]Success/Renamed[/green]", str(stats["success"]))
-        table.add_row("[yellow]Skipped[/yellow]", str(stats["skipped"]))
-        table.add_row("[red]Failed[/red]", str(stats["failed"]))
-        console.print(table)
-    else:
-        # Basic CLI fallback
-        def simple_callback(c, t, m):
-            if t > 0:
-                print(f"[{c}/{t}] {m}")
-            else:
-                print(f"{m}")
-        
-        stats = renamer.run_rename(root, progress_callback=simple_callback, **options)
-        print(f"Done. Stats: {stats}")
 
 if __name__ == "__main__":
     main()
